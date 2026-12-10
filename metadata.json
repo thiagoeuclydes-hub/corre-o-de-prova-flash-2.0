@@ -1,0 +1,6 @@
+{
+  "name": "Correção & Prova Flash",
+  "description": "Plataforma para professores criarem gabaritos, imprimirem cartões-resposta A5 com QR Code e corrigirem provas pela câmera com leitura óptica por IA.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

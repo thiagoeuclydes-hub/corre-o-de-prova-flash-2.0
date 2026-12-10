@@ -1,0 +1,1058 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { Cloud, RefreshCw } from 'lucide-react';
+import {
+  createDefaultExam,
+  generateExamCode,
+  LIMITS,
+  OPTIONS,
+  type AppTab,
+  type Exam,
+  type ExamQuestion,
+  type ExamResult,
+  type OptionLetter,
+  type ToastMessage,
+} from './types';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  testConnection,
+} from './lib/firebase';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { TopBar } from './components/TopBar';
+import { ExamBuilderTab } from './components/ExamBuilderTab';
+import { ScannerTab } from './components/ScannerTab';
+import { ResultsTab } from './components/ResultsTab';
+import { GuideTab } from './components/GuideTab';
+import { ExamsModal } from './components/ExamsModal';
+import { ShareExamModal } from './components/ShareExamModal';
+import { AuthHelpModal } from './components/AuthHelpModal';
+import { decodeExamTransferInput } from './lib/transfer';
+
+const STORAGE_EXAMS_KEY = 'prova_flash_exams_v1';
+const STORAGE_ACTIVE_KEY = 'prova_flash_active_exam_v1';
+const STORAGE_RESULTS_KEY = 'prova_flash_results_v1';
+
+function sanitizeExamCode(rawId?: string): string {
+  const cleaned = (rawId || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '');
+  if (/^[A-Z0-9-]{3,32}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return generateExamCode();
+}
+
+function sanitizeSafeId(rawId?: string): string {
+  const cleaned = (rawId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (/^[a-zA-Z0-9_-]{1,64}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return crypto.randomUUID();
+}
+
+function sanitizeOwnerId(rawOwner?: string): string {
+  const cleaned = (rawOwner || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned.length >= 1 && cleaned.length <= 128) {
+    return cleaned;
+  }
+  return 'professor';
+}
+
+function sanitizeQuestions(rawQuestions: unknown): ExamQuestion[] {
+  const list = Array.isArray(rawQuestions) ? rawQuestions.slice(0, LIMITS.QUESTIONS_MAX) : [];
+  if (list.length === 0) {
+    return createDefaultExam('professor').questions;
+  }
+  return list.map((item, idx) => {
+    const q = (item && typeof item === 'object' ? item : {}) as Partial<ExamQuestion>;
+    const opt = (q.answer || 'A').toString().toUpperCase();
+    const answer: OptionLetter = (OPTIONS as readonly string[]).includes(opt)
+      ? (opt as OptionLetter)
+      : 'A';
+    return {
+      num: idx + 1,
+      type: q.type === 'open' ? 'open' : 'objective',
+      answer,
+      expectedAnswer: (q.expectedAnswer || '')
+        .toString()
+        .toUpperCase()
+        .slice(0, LIMITS.OPEN_ANSWER_MAX),
+    };
+  });
+}
+
+function sanitizeExamPayload(exam: Exam, ownerId: string): Exam {
+  return {
+    id: sanitizeExamCode(exam.id),
+    ownerId: sanitizeOwnerId(ownerId),
+    title: (exam.title || 'Avaliação').trim().slice(0, LIMITS.TITLE_MAX) || 'Avaliação',
+    subject: (exam.subject || 'Geral').trim().slice(0, LIMITS.SUBJECT_MAX) || 'Geral',
+    studentClass: (exam.studentClass || 'Turma A').trim().slice(0, LIMITS.CLASS_MAX) || 'Turma A',
+    totalScore: Math.min(
+      LIMITS.TOTAL_SCORE_MAX,
+      Math.max(LIMITS.TOTAL_SCORE_MIN, Number(exam.totalScore) || 10)
+    ),
+    questions: sanitizeQuestions(exam.questions),
+    updatedAtMs: exam.updatedAtMs || Date.now(),
+  };
+}
+
+function isUnmodifiedDefaultExam(exam: Exam): boolean {
+  return (
+    exam.title === 'Avaliação Diagnóstica' &&
+    exam.subject === 'Conhecimentos Gerais' &&
+    exam.studentClass === 'Turma A' &&
+    exam.questions.length === 10 &&
+    exam.questions.every((q) => q.type === 'objective' && !q.expectedAnswer)
+  );
+}
+
+function loadLocalExams(): Exam[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_EXAMS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((ex) => sanitizeExamPayload(ex as Exam, (ex as Exam)?.ownerId || 'professor'));
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return [createDefaultExam('professor')];
+}
+
+function loadLocalResults(): ExamResult[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_RESULTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // fallback
+  }
+  return [];
+}
+
+function parseSharedExamFromHash(): Exam | null {
+  if (typeof window === 'undefined') return null;
+  if (!window.location.hash.startsWith('#import=')) return null;
+  return decodeExamTransferInput(window.location.hash);
+}
+
+function timestampToMs(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number') return val;
+  if (val && typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  return Date.now();
+}
+
+function buildExamCreateDoc(clean: Exam, uid: string) {
+  return {
+    id: clean.id,
+    ownerId: uid,
+    title: clean.title,
+    subject: clean.subject,
+    studentClass: clean.studentClass,
+    totalScore: clean.totalScore,
+    questions: clean.questions.map((q) => ({
+      num: q.num,
+      type: q.type,
+      answer: q.answer,
+      expectedAnswer: q.expectedAnswer,
+    })),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function buildExamUpdateDoc(clean: Exam) {
+  return {
+    title: clean.title,
+    subject: clean.subject,
+    studentClass: clean.studentClass,
+    totalScore: clean.totalScore,
+    questions: clean.questions.map((q) => ({
+      num: q.num,
+      type: q.type,
+      answer: q.answer,
+      expectedAnswer: q.expectedAnswer,
+    })),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function buildResultCreateDoc(record: ExamResult, uid: string) {
+  const totalQuestions = Math.min(100, Math.max(1, Math.round(record.totalQuestions || record.answers.length || 1)));
+  const correctCount = Math.min(100, Math.max(0, Math.round(record.correctCount || 0)));
+  const wrongCount = Math.min(100, Math.max(0, Math.round(record.wrongCount || 0)));
+  const answers = (Array.isArray(record.answers) && record.answers.length > 0
+    ? record.answers.slice(0, 30)
+    : [{ num: 1, type: 'objective' as const, selected: '', writtenText: '', openScore: 0, feedback: '', expectedAnswer: '' }]
+  ).map((a, idx) => ({
+    num: Number(a.num) || idx + 1,
+    type: a.type === 'open' ? 'open' : 'objective',
+    selected: (a.selected || '').toString().slice(0, 4),
+    writtenText: (a.writtenText || '').toString().slice(0, LIMITS.OPEN_ANSWER_MAX),
+    openScore: Number(a.openScore) || 0,
+    feedback: (a.feedback || '').toString().slice(0, 200),
+    expectedAnswer: (a.expectedAnswer || '').toString().slice(0, LIMITS.OPEN_ANSWER_MAX),
+  }));
+
+  return {
+    id: sanitizeSafeId(record.id),
+    examId: sanitizeExamCode(record.examId),
+    ownerId: uid,
+    studentName: (record.studentName || 'ALUNO SEM NOME').trim().slice(0, LIMITS.STUDENT_NAME_MAX) || 'ALUNO SEM NOME',
+    studentCode: (record.studentCode || '').trim().slice(0, LIMITS.STUDENT_CODE_MAX),
+    score: Math.min(1000, Math.max(0, Number(record.score) || 0)),
+    totalScore: Math.min(1000, Math.max(1, Number(record.totalScore) || 10)),
+    correctCount,
+    wrongCount,
+    totalQuestions,
+    answers,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function WorkspaceApp() {
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [customSession, setCustomSession] = useState<{ token: string; username: string } | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authModalState, setAuthModalState] = useState<{
+    open: boolean;
+    reason: 'connect' | 'unauthorized-domain';
+  }>({ open: false, reason: 'connect' });
+
+  const [activeTab, setActiveTab] = useState<AppTab>('criar');
+  const [exams, setExams] = useState<Exam[]>(() => loadLocalExams());
+  const [activeExamId, setActiveExamId] = useState<string>(() => {
+    const savedId = localStorage.getItem(STORAGE_ACTIVE_KEY);
+    const localList = loadLocalExams();
+    return savedId && localList.some((e) => e.id === savedId) ? savedId : localList[0]?.id || '';
+  });
+  const [results, setResults] = useState<ExamResult[]>(() => loadLocalResults());
+  const [cloudExamIds, setCloudExamIds] = useState<Set<string>>(() => new Set());
+  const [isSavingCloud, setIsSavingCloud] = useState(false);
+  const [examsModalOpen, setExamsModalOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const cloudExamIdsRef = useRef<Set<string>>(new Set());
+  const dirtyExamIdsRef = useRef<Set<string>>(new Set());
+  const saveTimerRef = useRef<number | null>(null);
+  const migratedUidRef = useRef<string | null>(null);
+
+  const verifiedUser = firebaseUser && firebaseUser.emailVerified ? firebaseUser : null;
+  const activeUid = verifiedUser?.uid || null;
+
+  const notify = useCallback((message: string, type: ToastMessage['type'] = 'info') => {
+    const id = crypto.randomUUID();
+    setToasts((prev) => [...prev, { id, message, type }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  // 1. Startup connection validation & Firebase auth listener
+  useEffect(() => {
+    testConnection();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        migratedUidRef.current = null;
+        cloudExamIdsRef.current = new Set();
+        setCloudExamIds(new Set());
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // 2. Save exam helper (Create or Update strictly matching firestore.rules)
+  const persistExamToCloud = useCallback(async (examToSave: Exam, uid: string) => {
+    const clean = sanitizeExamPayload(examToSave, uid);
+    const path = `exams/${clean.id}`;
+    const alreadyInCloud = cloudExamIdsRef.current.has(clean.id);
+
+    try {
+      setIsSavingCloud(true);
+      if (alreadyInCloud) {
+        await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
+      } else {
+        const existingSnap = await getDoc(doc(db, 'exams', clean.id));
+        if (existingSnap.exists()) {
+          await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
+        } else {
+          await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, uid));
+        }
+        cloudExamIdsRef.current.add(clean.id);
+        setCloudExamIds(new Set(cloudExamIdsRef.current));
+      }
+      dirtyExamIdsRef.current.delete(clean.id);
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        alreadyInCloud ? OperationType.UPDATE : OperationType.WRITE,
+        path
+      );
+    } finally {
+      setIsSavingCloud(false);
+    }
+  }, []);
+
+  // 3. One-time safe migration of local exams/results to Firestore on sign-in
+  useEffect(() => {
+    if (!authReady || !activeUid) return;
+    if (migratedUidRef.current === activeUid) return;
+    migratedUidRef.current = activeUid;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const cloudSnap = await getDocs(
+          query(collection(db, 'exams'), where('ownerId', '==', activeUid), limit(50))
+        );
+        if (cancelled) return;
+
+        const existingIds = new Set<string>();
+        cloudSnap.forEach((d) => existingIds.add(d.id));
+        existingIds.forEach((id) => cloudExamIdsRef.current.add(id));
+        setCloudExamIds(new Set(cloudExamIdsRef.current));
+
+        const localList = loadLocalExams();
+        const localResults = loadLocalResults();
+        const hasCustomLocalExam = localList.some((ex) => !isUnmodifiedDefaultExam(ex));
+
+        const toUpload = localList
+          .filter((ex) => {
+            if (existingIds.has(ex.id)) return false;
+            if (existingIds.size > 0 && isUnmodifiedDefaultExam(ex)) return false;
+            if (hasCustomLocalExam && isUnmodifiedDefaultExam(ex)) return false;
+            return true;
+          })
+          .slice(0, 20);
+
+        if (toUpload.length === 0) return;
+
+        let syncedCount = 0;
+        for (const rawEx of toUpload) {
+          if (cancelled) return;
+          const clean = sanitizeExamPayload(rawEx, activeUid);
+          await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, activeUid));
+          cloudExamIdsRef.current.add(clean.id);
+          syncedCount += 1;
+
+          const matchingResults = localResults
+            .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
+            .slice(0, 50);
+          for (const res of matchingResults) {
+            const safeResId = sanitizeSafeId(res.id);
+            const payload = buildResultCreateDoc(
+              { ...res, id: safeResId, examId: clean.id },
+              activeUid
+            );
+            await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
+          }
+        }
+
+        if (!cancelled) {
+          setCloudExamIds(new Set(cloudExamIdsRef.current));
+          if (syncedCount > 0) {
+            notify(
+              `${syncedCount} prova(s) sincronizada(s) com o Firebase! Agora aparece na Vercel e no celular.`,
+              'success'
+            );
+          }
+        }
+      } catch (error) {
+        if (!cancelled) {
+          handleFirestoreError(error, OperationType.WRITE, 'exams');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, activeUid, notify]);
+
+  // 4. Real-time Firestore listener for Exams
+  useEffect(() => {
+    if (!authReady || !activeUid) return;
+
+    const examsQuery = query(
+      collection(db, 'exams'),
+      where('ownerId', '==', activeUid),
+      limit(50)
+    );
+
+    const unsubscribe = onSnapshot(
+      examsQuery,
+      (snapshot) => {
+        const cloudIds = new Set<string>();
+        const cloudExams: Exam[] = [];
+
+        snapshot.forEach((docSnap) => {
+          const d = docSnap.data();
+          cloudIds.add(docSnap.id);
+          cloudExams.push(
+            sanitizeExamPayload(
+              {
+                id: docSnap.id,
+                ownerId: String(d.ownerId || activeUid),
+                title: String(d.title || 'Avaliação'),
+                subject: String(d.subject || 'Geral'),
+                studentClass: String(d.studentClass || 'Turma A'),
+                totalScore: Number(d.totalScore) || 10,
+                questions: Array.isArray(d.questions) ? (d.questions as ExamQuestion[]) : [],
+                updatedAtMs: timestampToMs(d.updatedAt || d.createdAt),
+              },
+              activeUid
+            )
+          );
+        });
+
+        cloudExamIdsRef.current = cloudIds;
+        setCloudExamIds(cloudIds);
+
+        if (cloudExams.length > 0) {
+          cloudExams.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+          setExams((prev) => {
+            const byId = new Map(prev.map((e) => [e.id, e]));
+            return cloudExams.map((cloudEx) =>
+              dirtyExamIdsRef.current.has(cloudEx.id) && byId.has(cloudEx.id)
+                ? byId.get(cloudEx.id)!
+                : cloudEx
+            );
+          });
+          setActiveExamId((prevActive) =>
+            cloudExams.some((e) => e.id === prevActive) ? prevActive : cloudExams[0].id
+          );
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'exams');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authReady, activeUid]);
+
+  // 5. Real-time Firestore listener for Active Exam Results
+  const activeExamInCloud = Boolean(activeExamId && cloudExamIds.has(activeExamId));
+  useEffect(() => {
+    if (!authReady || !activeUid || !activeExamId || !activeExamInCloud) return;
+
+    const resultsPath = `exams/${activeExamId}/results`;
+    const resultsQuery = query(
+      collection(db, 'exams', activeExamId, 'results'),
+      where('ownerId', '==', activeUid),
+      limit(200)
+    );
+
+    const unsubscribe = onSnapshot(
+      resultsQuery,
+      (snapshot) => {
+        const cloudResults: ExamResult[] = [];
+        snapshot.forEach((docSnap) => {
+          const d = docSnap.data();
+          cloudResults.push({
+            id: docSnap.id,
+            examId: String(d.examId || activeExamId),
+            ownerId: String(d.ownerId || activeUid),
+            studentName: String(d.studentName || 'ALUNO SEM NOME'),
+            studentCode: String(d.studentCode || ''),
+            score: Number(d.score) || 0,
+            totalScore: Number(d.totalScore) || 10,
+            correctCount: Number(d.correctCount) || 0,
+            wrongCount: Number(d.wrongCount) || 0,
+            totalQuestions: Number(d.totalQuestions) || 1,
+            answers: Array.isArray(d.answers) ? d.answers : [],
+            createdAtMs: timestampToMs(d.createdAt || d.updatedAt),
+          });
+        });
+
+        setResults((prev) => {
+          const otherResults = prev.filter((r) => r.examId !== activeExamId);
+          return [...cloudResults, ...otherResults];
+        });
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, resultsPath);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authReady, activeUid, activeExamId, activeExamInCloud]);
+
+  // 6. Import shared exam from URL hash (#import=...)
+  useEffect(() => {
+    const imported = parseSharedExamFromHash();
+    if (imported) {
+      const clean = sanitizeExamPayload(imported, activeUid || 'professor');
+      setExams((prev) => {
+        const filtered = prev.filter((e) => e.id !== clean.id);
+        return [clean, ...filtered];
+      });
+      setActiveExamId(clean.id);
+      window.history.replaceState(null, '', window.location.pathname);
+      notify(`Prova "${clean.title}" (${clean.id}) carregada!`, 'success');
+      if (activeUid) {
+        void persistExamToCloud(clean, activeUid);
+      }
+    }
+  }, [activeUid, notify, persistExamToCloud]);
+
+  // 7. Local cache persistence
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_EXAMS_KEY, JSON.stringify(exams));
+      if (activeExamId) localStorage.setItem(STORAGE_ACTIVE_KEY, activeExamId);
+      localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(results));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [exams, activeExamId, results]);
+
+  const activeExam = exams.find((e) => e.id === activeExamId) || exams[0];
+
+  const handleSignInGoogle = async () => {
+    setIsSigningIn(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      setCustomSession(null);
+      setAuthModalState({ open: false, reason: 'connect' });
+      notify('Conta Google conectada ao Firebase!', 'success');
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error
+          ? String((error as { code: unknown }).code)
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        setAuthModalState({ open: true, reason: 'unauthorized-domain' });
+      } else if (code === 'auth/popup-blocked') {
+        notify(
+          'O navegador bloqueou a janela do Google. Permita pop-ups para este site e tente novamente.',
+          'warning'
+        );
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        notify('Não foi possível entrar com o Google. Tente novamente.', 'error');
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      if (firebaseUser) {
+        await signOut(auth);
+      }
+      setCustomSession(null);
+      notify('Você saiu da sua conta.', 'info');
+    } catch {
+      notify('Erro ao sair da conta.', 'error');
+    }
+  };
+
+  const getAuthToken = useCallback(async (): Promise<string | null> => {
+    if (auth.currentUser) {
+      try {
+        return await auth.currentUser.getIdToken();
+      } catch {
+        return null;
+      }
+    }
+    if (customSession?.token) {
+      return customSession.token;
+    }
+    return null;
+  }, [customSession]);
+
+  const handleUpdateExam = (updated: Exam) => {
+    const clean = sanitizeExamPayload(updated, activeUid || 'professor');
+    setExams((prev) => prev.map((e) => (e.id === clean.id ? clean : e)));
+
+    if (activeUid) {
+      dirtyExamIdsRef.current.add(clean.id);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        void persistExamToCloud(clean, activeUid);
+      }, 1200);
+    }
+  };
+
+  const handleSaveExamNow = async (examToSave: Exam) => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const clean = sanitizeExamPayload(examToSave, activeUid || 'professor');
+    setExams((prev) => prev.map((e) => (e.id === clean.id ? clean : e)));
+    if (activeUid) {
+      await persistExamToCloud(clean, activeUid);
+      notify(`Prova "${clean.title}" salva no Firebase.`, 'success');
+    } else {
+      notify(`Prova "${clean.title}" salva neste navegador.`, 'success');
+    }
+  };
+
+  const handleCreateNewExam = () => {
+    const created = createDefaultExam(activeUid || 'professor');
+    created.title = `Nova Avaliação (${exams.length + 1})`;
+    setExams((prev) => [created, ...prev]);
+    setActiveExamId(created.id);
+    if (activeUid) {
+      void persistExamToCloud(created, activeUid);
+      notify('Nova prova criada e salva no Firebase.', 'success');
+    } else {
+      notify('Nova prova criada localmente.', 'info');
+    }
+  };
+
+  const handleDeleteExam = (examId: string) => {
+    setConfirmState({
+      title: 'Excluir prova',
+      message: 'Deseja excluir esta prova da sua lista?',
+      onConfirm: async () => {
+        setConfirmState(null);
+        if (activeUid && cloudExamIdsRef.current.has(examId)) {
+          try {
+            await deleteDoc(doc(db, 'exams', examId));
+            cloudExamIdsRef.current.delete(examId);
+            setCloudExamIds(new Set(cloudExamIdsRef.current));
+          } catch (error) {
+            handleFirestoreError(error, OperationType.DELETE, `exams/${examId}`);
+          }
+        }
+        setExams((prev) => {
+          const remaining = prev.filter((e) => e.id !== examId);
+          if (remaining.length === 0) {
+            const fresh = createDefaultExam(activeUid || 'professor');
+            setActiveExamId(fresh.id);
+            return [fresh];
+          }
+          if (activeExamId === examId) {
+            setActiveExamId(remaining[0].id);
+          }
+          return remaining;
+        });
+        notify('Prova excluída.', 'info');
+      },
+    });
+  };
+
+  const handleSelectExamByCode = async (code: string): Promise<Exam | null> => {
+    const cleanCode = sanitizeExamCode(code);
+    const found = exams.find((e) => e.id === cleanCode);
+    if (found) {
+      setActiveExamId(found.id);
+      return found;
+    }
+
+    if (activeUid) {
+      try {
+        const snap = await getDoc(doc(db, 'exams', cleanCode));
+        if (snap.exists() && snap.data().ownerId === activeUid) {
+          const d = snap.data();
+          const loaded = sanitizeExamPayload(
+            {
+              id: snap.id,
+              ownerId: activeUid,
+              title: String(d.title || 'Avaliação'),
+              subject: String(d.subject || 'Geral'),
+              studentClass: String(d.studentClass || 'Turma A'),
+              totalScore: Number(d.totalScore) || 10,
+              questions: Array.isArray(d.questions) ? (d.questions as ExamQuestion[]) : [],
+              updatedAtMs: timestampToMs(d.updatedAt || d.createdAt),
+            },
+            activeUid
+          );
+          cloudExamIdsRef.current.add(loaded.id);
+          setCloudExamIds(new Set(cloudExamIdsRef.current));
+          setExams((prev) => [loaded, ...prev.filter((e) => e.id !== loaded.id)]);
+          setActiveExamId(loaded.id);
+          return loaded;
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `exams/${cleanCode}`);
+      }
+    }
+
+    return null;
+  };
+
+  const handleSaveResult = async (
+    resultInput: Omit<ExamResult, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+  ): Promise<boolean> => {
+    const resultId = crypto.randomUUID();
+    const record: ExamResult = {
+      ...resultInput,
+      id: resultId,
+      ownerId: activeUid || customSession?.username || 'professor',
+      createdAtMs: Date.now(),
+    };
+
+    if (activeUid) {
+      const targetExam = exams.find((e) => e.id === record.examId) || activeExam;
+      if (targetExam && !cloudExamIdsRef.current.has(targetExam.id)) {
+        await persistExamToCloud(targetExam, activeUid);
+      }
+      const path = `exams/${record.examId}/results/${resultId}`;
+      try {
+        await setDoc(
+          doc(db, 'exams', record.examId, 'results', resultId),
+          buildResultCreateDoc(record, activeUid)
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
+    }
+
+    setResults((prev) => [record, ...prev.filter((r) => r.id !== resultId)]);
+    notify(`Nota de ${record.studentName} salva!`, 'success');
+    return true;
+  };
+
+  const handleDeleteResult = (resultId: string) => {
+    setConfirmState({
+      title: 'Excluir nota',
+      message: 'Deseja remover o resultado deste aluno?',
+      onConfirm: async () => {
+        setConfirmState(null);
+        const target = results.find((r) => r.id === resultId);
+        const examId = target?.examId || activeExam?.id;
+        if (activeUid && examId) {
+          try {
+            await deleteDoc(doc(db, 'exams', examId, 'results', resultId));
+          } catch (error) {
+            handleFirestoreError(error, OperationType.DELETE, `exams/${examId}/results/${resultId}`);
+          }
+        }
+        setResults((prev) => prev.filter((r) => r.id !== resultId));
+        notify('Nota removida.', 'info');
+      },
+    });
+  };
+
+  const handleClearExamResults = () => {
+    if (!activeExam) return;
+    setConfirmState({
+      title: 'Limpar notas da turma',
+      message: `Deseja apagar todas as notas salvas para "${activeExam.title}"?`,
+      onConfirm: async () => {
+        setConfirmState(null);
+        if (activeUid) {
+          try {
+            const snap = await getDocs(
+              query(
+                collection(db, 'exams', activeExam.id, 'results'),
+                where('ownerId', '==', activeUid),
+                limit(200)
+              )
+            );
+            const batch = writeBatch(db);
+            snap.forEach((docSnap) => batch.delete(docSnap.ref));
+            await batch.commit();
+          } catch (error) {
+            handleFirestoreError(
+              error,
+              OperationType.DELETE,
+              `exams/${activeExam.id}/results`
+            );
+          }
+        }
+        setResults((prev) => prev.filter((r) => r.examId !== activeExam.id));
+        notify('Resultados da turma apagados.', 'info');
+      },
+    });
+  };
+
+  const handleImportTransferCode = (rawInput: string): boolean => {
+    const imported = decodeExamTransferInput(rawInput);
+    if (!imported) return false;
+    const clean = sanitizeExamPayload(imported, activeUid || 'professor');
+    setExams((prev) => {
+      const filtered = prev.filter((e) => e.id !== clean.id);
+      return [clean, ...filtered];
+    });
+    setActiveExamId(clean.id);
+    if (activeUid) {
+      void persistExamToCloud(clean, activeUid);
+    }
+    notify(`Prova "${clean.title}" (${clean.id}) importada!`, 'success');
+    return true;
+  };
+
+  const handleImportBackup = async (data: { exams?: Exam[]; results?: ExamResult[] }) => {
+    const importedExams: Exam[] = [];
+    if (Array.isArray(data.exams)) {
+      for (const ex of data.exams) {
+        if (ex?.id) {
+          importedExams.push(sanitizeExamPayload(ex, activeUid || 'professor'));
+        }
+      }
+      setExams((prev) => {
+        const merged = [...prev];
+        for (const clean of importedExams) {
+          if (!merged.some((p) => p.id === clean.id)) {
+            merged.unshift(clean);
+          }
+        }
+        return merged;
+      });
+      if (activeUid) {
+        for (const clean of importedExams.slice(0, 20)) {
+          await persistExamToCloud(clean, activeUid);
+        }
+      }
+    }
+
+    if (Array.isArray(data.results)) {
+      const validResults = data.results.filter((r) => Boolean(r?.id && r?.examId));
+      setResults((prev) => {
+        const merged = [...prev];
+        for (const res of validResults) {
+          if (!merged.some((p) => p.id === res.id)) {
+            merged.unshift(res);
+          }
+        }
+        return merged;
+      });
+      if (activeUid) {
+        for (const res of validResults.slice(0, 50)) {
+          const safeId = sanitizeSafeId(res.id);
+          const examCode = sanitizeExamCode(res.examId);
+          if (cloudExamIdsRef.current.has(examCode)) {
+            try {
+              await setDoc(
+                doc(db, 'exams', examCode, 'results', safeId),
+                buildResultCreateDoc({ ...res, id: safeId, examId: examCode }, activeUid)
+              );
+            } catch (error) {
+              handleFirestoreError(
+                error,
+                OperationType.WRITE,
+                `exams/${examCode}/results/${safeId}`
+              );
+            }
+          }
+        }
+      }
+    }
+    notify('Backup restaurado com sucesso.', 'success');
+  };
+
+  const userLabel = verifiedUser?.email || customSession?.username || null;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      {/* Toasts */}
+      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+        {toasts.map((toast) => {
+          const styles = {
+            success: 'bg-emerald-700 text-white',
+            error: 'bg-rose-700 text-white',
+            warning: 'bg-amber-500 text-slate-950',
+            info: 'bg-slate-900 text-white',
+          };
+          return (
+            <div
+              key={toast.id}
+              className={`${styles[toast.type]} px-4 py-3 rounded-lg shadow-lg text-xs sm:text-sm font-medium pointer-events-auto`}
+            >
+              {toast.message}
+            </div>
+          );
+        })}
+      </div>
+
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        userLabel={userLabel}
+        isSigningIn={isSigningIn}
+        onSignInGoogle={handleSignInGoogle}
+        onSignOut={handleSignOut}
+      />
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {authReady && !verifiedUser && (
+          <div className="bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                <RefreshCw className="w-4 h-4" />
+              </div>
+              <div className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+                <strong className="text-slate-900">Sincronizar provas com o Firebase:</strong>{' '}
+                {customSession
+                  ? 'Você está usando apenas o login local deste servidor.'
+                  : 'Entre com sua conta Google no AI Studio e na Vercel para abrir as mesmas provas em qualquer lugar.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={isSigningIn}
+              onClick={handleSignInGoogle}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Cloud className="w-4 h-4" />
+              <span>{isSigningIn ? 'Conectando...' : 'Entrar com Google'}</span>
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'criar' && activeExam && (
+          <ExamBuilderTab
+            exam={activeExam}
+            examsCount={exams.length}
+            isSignedIn={Boolean(verifiedUser)}
+            isSaving={isSavingCloud}
+            onUpdateExam={handleUpdateExam}
+            onSaveExam={handleSaveExamNow}
+            onCreateNewExam={handleCreateNewExam}
+            onOpenExamsModal={() => setExamsModalOpen(true)}
+            onOpenShareModal={() => setShareModalOpen(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'corrigir' && activeExam && (
+          <ScannerTab
+            exam={activeExam}
+            allExams={exams}
+            getAuthToken={getAuthToken}
+            onRequireAuth={() => setAuthModalState({ open: true, reason: 'connect' })}
+            onSessionExpired={() => {
+              setCustomSession(null);
+              setAuthModalState({ open: true, reason: 'connect' });
+            }}
+            onSelectExamByCode={handleSelectExamByCode}
+            onSaveResult={handleSaveResult}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'resultados' && activeExam && (
+          <ResultsTab
+            exam={activeExam}
+            allExams={exams}
+            results={results}
+            onDeleteResult={handleDeleteResult}
+            onClearExamResults={handleClearExamResults}
+            onImportBackup={handleImportBackup}
+            onGoToScanner={() => setActiveTab('corrigir')}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'ajuda' && <GuideTab />}
+      </main>
+
+      <ExamsModal
+        isOpen={examsModalOpen}
+        exams={exams}
+        activeExamId={activeExamId}
+        onSelectExam={(id) => setActiveExamId(id)}
+        onDeleteExam={handleDeleteExam}
+        onImportTransferCode={handleImportTransferCode}
+        onClose={() => setExamsModalOpen(false)}
+      />
+
+      {activeExam && (
+        <ShareExamModal
+          isOpen={shareModalOpen}
+          exam={activeExam}
+          onClose={() => setShareModalOpen(false)}
+          onNotify={notify}
+        />
+      )}
+
+      <AuthHelpModal
+        isOpen={authModalState.open}
+        reason={authModalState.reason}
+        currentHost={typeof window !== 'undefined' ? window.location.hostname : ''}
+        isSigningIn={isSigningIn}
+        onSignInGoogle={handleSignInGoogle}
+        onCustomAuthenticated={(token, username) => {
+          setCustomSession({ token, username });
+          notify(`Conectado localmente como ${username}.`, 'info');
+        }}
+        onClose={() => setAuthModalState({ open: false, reason: 'connect' })}
+      />
+
+      {confirmState && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-5 border border-slate-200 space-y-4">
+            <h2 className="text-base font-bold text-slate-900">{confirmState.title}</h2>
+            <p className="text-xs text-slate-600 leading-relaxed">{confirmState.message}</p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmState(null)}
+                className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={confirmState.onConfirm}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
+              >
+                Confirmar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <WorkspaceApp />
+    </ErrorBoundary>
+  );
+}
