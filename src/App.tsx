@@ -51,7 +51,7 @@ import { GuideTab } from './components/GuideTab';
 import { ExamsModal } from './components/ExamsModal';
 import { ShareExamModal } from './components/ShareExamModal';
 import { AuthHelpModal } from './components/AuthHelpModal';
-import { decodeExamTransferInput } from './lib/transfer';
+import { decodeExamTransferInput, decodeExamsTransferInput } from './lib/transfer';
 
 const STORAGE_EXAMS_KEY = 'prova_flash_exams_v1';
 const STORAGE_ACTIVE_KEY = 'prova_flash_active_exam_v1';
@@ -129,7 +129,9 @@ function isUnmodifiedDefaultExam(exam: Exam): boolean {
     exam.subject === 'Conhecimentos Gerais' &&
     exam.studentClass === 'Turma A' &&
     exam.questions.length === 10 &&
-    exam.questions.every((q) => q.type === 'objective' && !q.expectedAnswer)
+    exam.questions.every(
+      (q, idx) => q.type === 'objective' && !q.expectedAnswer && q.answer === OPTIONS[idx % 5]
+    )
   );
 }
 
@@ -276,6 +278,11 @@ function WorkspaceApp() {
 
   const cloudExamIdsRef = useRef<Set<string>>(new Set());
   const dirtyExamIdsRef = useRef<Set<string>>(new Set());
+  const deletedExamIdsRef = useRef<Set<string>>(new Set());
+  const examsRef = useRef<Exam[]>(exams);
+  const resultsRef = useRef<ExamResult[]>(results);
+  examsRef.current = exams;
+  resultsRef.current = results;
   const saveTimerRef = useRef<number | null>(null);
   const migratedUidRef = useRef<string | null>(null);
 
@@ -356,8 +363,14 @@ function WorkspaceApp() {
         existingIds.forEach((id) => cloudExamIdsRef.current.add(id));
         setCloudExamIds(new Set(cloudExamIdsRef.current));
 
-        const localList = loadLocalExams();
-        const localResults = loadLocalResults();
+        const localMap = new Map<string, Exam>();
+        for (const ex of [...examsRef.current, ...loadLocalExams()]) {
+          if (!deletedExamIdsRef.current.has(ex.id) && !localMap.has(ex.id)) {
+            localMap.set(ex.id, ex);
+          }
+        }
+        const localList = Array.from(localMap.values());
+        const localResults = resultsRef.current.length > 0 ? resultsRef.current : loadLocalResults();
         const hasCustomLocalExam = localList.some((ex) => !isUnmodifiedDefaultExam(ex));
 
         const toUpload = localList
@@ -367,28 +380,35 @@ function WorkspaceApp() {
             if (hasCustomLocalExam && isUnmodifiedDefaultExam(ex)) return false;
             return true;
           })
-          .slice(0, 20);
+          .slice(0, 30);
 
         if (toUpload.length === 0) return;
 
+        setIsSavingCloud(true);
         let syncedCount = 0;
-        for (const rawEx of toUpload) {
-          if (cancelled) return;
-          const clean = sanitizeExamPayload(rawEx, activeUid);
-          await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, activeUid));
-          cloudExamIdsRef.current.add(clean.id);
-          syncedCount += 1;
+        try {
+          for (const rawEx of toUpload) {
+            if (cancelled) return;
+            const clean = sanitizeExamPayload(rawEx, activeUid);
+            await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, activeUid));
+            cloudExamIdsRef.current.add(clean.id);
+            syncedCount += 1;
 
-          const matchingResults = localResults
-            .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
-            .slice(0, 50);
-          for (const res of matchingResults) {
-            const safeResId = sanitizeSafeId(res.id);
-            const payload = buildResultCreateDoc(
-              { ...res, id: safeResId, examId: clean.id },
-              activeUid
-            );
-            await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
+            const matchingResults = localResults
+              .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
+              .slice(0, 50);
+            for (const res of matchingResults) {
+              const safeResId = sanitizeSafeId(res.id);
+              const payload = buildResultCreateDoc(
+                { ...res, id: safeResId, examId: clean.id },
+                activeUid
+              );
+              await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
+            }
+          }
+        } finally {
+          if (!cancelled) {
+            setIsSavingCloud(false);
           }
         }
 
@@ -456,14 +476,24 @@ function WorkspaceApp() {
           cloudExams.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
           setExams((prev) => {
             const byId = new Map(prev.map((e) => [e.id, e]));
-            return cloudExams.map((cloudEx) =>
+            const mergedCloud = cloudExams.map((cloudEx) =>
               dirtyExamIdsRef.current.has(cloudEx.id) && byId.has(cloudEx.id)
                 ? byId.get(cloudEx.id)!
                 : cloudEx
             );
+            const localUnsynced = prev.filter(
+              (e) =>
+                !cloudIds.has(e.id) &&
+                !deletedExamIdsRef.current.has(e.id) &&
+                !isUnmodifiedDefaultExam(e)
+            );
+            return [...localUnsynced, ...mergedCloud];
           });
           setActiveExamId((prevActive) =>
-            cloudExams.some((e) => e.id === prevActive) ? prevActive : cloudExams[0].id
+            cloudExams.some((e) => e.id === prevActive) ||
+            examsRef.current.some((e) => e.id === prevActive && !deletedExamIdsRef.current.has(e.id))
+              ? prevActive
+              : cloudExams[0].id
           );
         }
       },
@@ -656,6 +686,7 @@ function WorkspaceApp() {
       message: 'Deseja excluir esta prova da sua lista?',
       onConfirm: async () => {
         setConfirmState(null);
+        deletedExamIdsRef.current.add(examId);
         if (activeUid && cloudExamIdsRef.current.has(examId)) {
           try {
             await deleteDoc(doc(db, 'exams', examId));
@@ -808,20 +839,73 @@ function WorkspaceApp() {
     });
   };
 
-  const handleImportTransferCode = (rawInput: string): boolean => {
-    const imported = decodeExamTransferInput(rawInput);
-    if (!imported) return false;
-    const clean = sanitizeExamPayload(imported, activeUid || 'professor');
-    setExams((prev) => {
-      const filtered = prev.filter((e) => e.id !== clean.id);
-      return [clean, ...filtered];
-    });
-    setActiveExamId(clean.id);
-    if (activeUid) {
-      void persistExamToCloud(clean, activeUid);
+  const handleSyncAllToCloud = async () => {
+    if (!activeUid) {
+      await handleSignInGoogle();
+      return;
     }
-    notify(`Prova "${clean.title}" (${clean.id}) importada!`, 'success');
-    return true;
+
+    const targets = examsRef.current.filter(
+      (ex) => !cloudExamIdsRef.current.has(ex.id) || dirtyExamIdsRef.current.has(ex.id)
+    );
+    const listToSync = targets.length > 0 ? targets : examsRef.current;
+
+    setIsSavingCloud(true);
+    let count = 0;
+    try {
+      for (const ex of listToSync.slice(0, 30)) {
+        await persistExamToCloud(ex, activeUid);
+        count += 1;
+
+        const matchingResults = resultsRef.current
+          .filter((r) => r.examId === ex.id)
+          .slice(0, 50);
+        for (const res of matchingResults) {
+          const safeResId = sanitizeSafeId(res.id);
+          await setDoc(
+            doc(db, 'exams', ex.id, 'results', safeResId),
+            buildResultCreateDoc({ ...res, id: safeResId, examId: ex.id }, activeUid)
+          );
+        }
+      }
+      notify(
+        `${count} prova(s) sincronizada(s) com o Firebase! Abra na Vercel com a mesma conta Google.`,
+        'success'
+      );
+    } finally {
+      setIsSavingCloud(false);
+    }
+  };
+
+  const handleImportTransferCode = (rawInput: string): number => {
+    const importedList = decodeExamsTransferInput(rawInput);
+    if (importedList.length === 0) return 0;
+
+    const cleanedList = importedList.map((item) =>
+      sanitizeExamPayload(item, activeUid || 'professor')
+    );
+
+    setExams((prev) => {
+      const importedIds = new Set(cleanedList.map((c) => c.id));
+      const remaining = prev.filter((e) => !importedIds.has(e.id));
+      return [...cleanedList, ...remaining];
+    });
+    setActiveExamId(cleanedList[0].id);
+
+    if (activeUid) {
+      void (async () => {
+        for (const clean of cleanedList.slice(0, 30)) {
+          await persistExamToCloud(clean, activeUid);
+        }
+      })();
+    }
+
+    if (cleanedList.length === 1) {
+      notify(`Prova "${cleanedList[0].title}" (${cleanedList[0].id}) importada!`, 'success');
+    } else {
+      notify(`${cleanedList.length} provas importadas com sucesso!`, 'success');
+    }
+    return cleanedList.length;
   };
 
   const handleImportBackup = async (data: { exams?: Exam[]; results?: ExamResult[] }) => {
@@ -942,6 +1026,26 @@ function WorkspaceApp() {
           </div>
         )}
 
+        {authReady && verifiedUser && exams.some((e) => !cloudExamIds.has(e.id)) && (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm text-amber-950">
+              <strong>
+                {exams.filter((e) => !cloudExamIds.has(e.id)).length} prova(s) feita(s) aqui
+              </strong>{' '}
+              ainda estão só neste navegador. Clique ao lado para enviar todas para o Firebase.
+            </div>
+            <button
+              type="button"
+              disabled={isSavingCloud}
+              onClick={handleSyncAllToCloud}
+              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSavingCloud ? 'animate-spin' : ''}`} />
+              <span>{isSavingCloud ? 'Enviando...' : 'Sincronizar Todas Agora'}</span>
+            </button>
+          </div>
+        )}
+
         {activeTab === 'criar' && activeExam && (
           <ExamBuilderTab
             exam={activeExam}
@@ -993,9 +1097,14 @@ function WorkspaceApp() {
         isOpen={examsModalOpen}
         exams={exams}
         activeExamId={activeExamId}
+        cloudExamIds={cloudExamIds}
+        isSignedIn={Boolean(verifiedUser)}
+        isSyncing={isSavingCloud}
         onSelectExam={(id) => setActiveExamId(id)}
         onDeleteExam={handleDeleteExam}
+        onSyncAllToCloud={handleSyncAllToCloud}
         onImportTransferCode={handleImportTransferCode}
+        onNotify={notify}
         onClose={() => setExamsModalOpen(false)}
       />
 

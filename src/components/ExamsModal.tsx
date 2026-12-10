@@ -1,14 +1,20 @@
 import { useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { Check, Cloud, Copy, RefreshCw, Trash2, X } from 'lucide-react';
 import type { Exam } from '../types';
+import { encodeExamsBundleCode } from '../lib/transfer';
 
 interface ExamsModalProps {
   isOpen: boolean;
   exams: Exam[];
   activeExamId: string;
+  cloudExamIds: Set<string>;
+  isSignedIn: boolean;
+  isSyncing: boolean;
   onSelectExam: (examId: string) => void;
   onDeleteExam: (examId: string) => void;
-  onImportTransferCode: (rawInput: string) => boolean;
+  onSyncAllToCloud: () => void;
+  onImportTransferCode: (rawInput: string) => number;
+  onNotify: (msg: string, type: 'success' | 'error' | 'info' | 'warning') => void;
   onClose: () => void;
 }
 
@@ -16,25 +22,51 @@ export function ExamsModal({
   isOpen,
   exams,
   activeExamId,
+  cloudExamIds,
+  isSignedIn,
+  isSyncing,
   onSelectExam,
   onDeleteExam,
+  onSyncAllToCloud,
   onImportTransferCode,
+  onNotify,
   onClose,
 }: ExamsModalProps) {
   const [transferInput, setTransferInput] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
+  const [copiedBundle, setCopiedBundle] = useState(false);
 
   if (!isOpen) return null;
+
+  const localOnlyCount = exams.filter((e) => !cloudExamIds.has(e.id)).length;
 
   const handleImportSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setImportError(null);
-    const ok = onImportTransferCode(transferInput);
-    if (ok) {
+    const count = onImportTransferCode(transferInput);
+    if (count > 0) {
       setTransferInput('');
       onClose();
     } else {
-      setImportError('Código ou link inválido. Copie o código em "Abrir no Celular" e tente novamente.');
+      setImportError(
+        'Código ou link inválido. Copie o código em "Copiar Todas" ou "Abrir no Celular" e tente novamente.'
+      );
+    }
+  };
+
+  const handleCopyAllBundle = async () => {
+    if (exams.length === 0) return;
+    try {
+      const code = encodeExamsBundleCode(exams);
+      await navigator.clipboard.writeText(code);
+      setCopiedBundle(true);
+      onNotify(
+        `Código com todas as ${exams.length} prova(s) copiado! Cole em "Minhas Provas" na Vercel.`,
+        'success'
+      );
+      setTimeout(() => setCopiedBundle(false), 2500);
+    } catch {
+      onNotify('Não foi possível copiar automaticamente.', 'warning');
     }
   };
 
@@ -42,7 +74,7 @@ export function ExamsModal({
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-xl max-w-lg w-full p-5 border border-slate-200 space-y-4">
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <h2 className="text-base font-bold text-slate-900">Minhas Provas</h2>
+          <h2 className="text-base font-bold text-slate-900">Minhas Provas ({exams.length})</h2>
           <button
             type="button"
             onClick={onClose}
@@ -53,17 +85,71 @@ export function ExamsModal({
           </button>
         </div>
 
-        {/* Importar prova de outro endereço (ex: AI Studio -> Vercel) */}
+        {/* Status de Sincronização Firebase */}
+        <div className="bg-indigo-50/80 border border-indigo-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-slate-700">
+            {isSignedIn ? (
+              localOnlyCount > 0 ? (
+                <span>
+                  <strong>{localOnlyCount}</strong> prova(s) aguardando envio para o Firebase.
+                </span>
+              ) : (
+                <span>
+                  Todas as <strong>{exams.length}</strong> prova(s) estão sincronizadas no Firebase.
+                </span>
+              )
+            ) : (
+              <span>Entre com o Google para enviar suas {exams.length} prova(s) para o Firebase.</span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={onSyncAllToCloud}
+            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            {isSignedIn ? (
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            ) : (
+              <Cloud className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isSyncing
+                ? 'Sincronizando...'
+                : isSignedIn
+                ? 'Sincronizar com Firebase'
+                : 'Entrar com Google'}
+            </span>
+          </button>
+        </div>
+
+        {/* Transferência direta entre AI Studio e Vercel */}
         <form
           onSubmit={handleImportSubmit}
-          className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2"
+          className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5"
         >
-          <label
-            htmlFor="import-transfer-code"
-            className="block text-xs font-semibold text-slate-700"
-          >
-            Trazer prova de outro endereço (cole o código ou link):
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor="import-transfer-code"
+              className="text-xs font-semibold text-slate-700"
+            >
+              Trazer ou levar provas entre AI Studio e Vercel:
+            </label>
+            <button
+              type="button"
+              onClick={handleCopyAllBundle}
+              className="px-2.5 py-1 rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+            >
+              {copiedBundle ? (
+                <Check className="w-3 h-3 text-emerald-600" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>
+                {copiedBundle ? 'Copiado!' : `Copiar Todas (${exams.length})`}
+              </span>
+            </button>
+          </div>
           <div className="flex gap-2">
             <input
               id="import-transfer-code"
@@ -73,12 +159,12 @@ export function ExamsModal({
                 setTransferInput(e.target.value);
                 setImportError(null);
               }}
-              placeholder="FLASHPROVA:..."
+              placeholder="Cole aqui FLASHLOTE:... ou FLASHPROVA:..."
               className="flex-1 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-none"
             />
             <button
               type="submit"
-              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold whitespace-nowrap transition-colors"
+              className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap transition-colors"
             >
               Importar
             </button>
@@ -86,7 +172,7 @@ export function ExamsModal({
           {importError && <p className="text-xs text-rose-700">{importError}</p>}
         </form>
 
-        <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto pr-1">
+        <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto pr-1">
           {exams.length === 0 ? (
             <p className="text-xs text-slate-400 text-center py-8">
               Nenhuma prova salva ainda.
@@ -94,6 +180,7 @@ export function ExamsModal({
           ) : (
             exams.map((ex) => {
               const isActive = ex.id === activeExamId;
+              const isCloud = cloudExamIds.has(ex.id);
               const openCount = ex.questions.filter((q) => q.type === 'open').length;
               return (
                 <div
@@ -120,7 +207,10 @@ export function ExamsModal({
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5 truncate">
                       {ex.subject} · {ex.studentClass} · {ex.questions.length} questões
-                      {openCount > 0 ? ` (${openCount} abertas)` : ''}
+                      {openCount > 0 ? ` (${openCount} abertas)` : ''} ·{' '}
+                      <span className={isCloud ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
+                        {isCloud ? 'Salva no Firebase' : 'Só neste navegador'}
+                      </span>
                     </p>
                   </button>
 
