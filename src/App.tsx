@@ -266,7 +266,9 @@ function WorkspaceApp() {
   });
   const [results, setResults] = useState<ExamResult[]>(() => loadLocalResults());
   const [cloudExamIds, setCloudExamIds] = useState<Set<string>>(() => new Set());
+  const [cloudLoadedOnce, setCloudLoadedOnce] = useState(false);
   const [isSavingCloud, setIsSavingCloud] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [examsModalOpen, setExamsModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -279,6 +281,8 @@ function WorkspaceApp() {
   const cloudExamIdsRef = useRef<Set<string>>(new Set());
   const dirtyExamIdsRef = useRef<Set<string>>(new Set());
   const deletedExamIdsRef = useRef<Set<string>>(new Set());
+  const autoAttemptedRef = useRef<Set<string>>(new Set());
+  const writeQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const examsRef = useRef<Exam[]>(exams);
   const resultsRef = useRef<ExamResult[]>(results);
   examsRef.current = exams;
@@ -306,43 +310,66 @@ function WorkspaceApp() {
       if (!user) {
         migratedUidRef.current = null;
         cloudExamIdsRef.current = new Set();
+        autoAttemptedRef.current = new Set();
         setCloudExamIds(new Set());
+        setCloudLoadedOnce(false);
+        setSyncError(null);
       }
     });
     return () => unsub();
   }, []);
 
-  // 2. Save exam helper (Create or Update strictly matching firestore.rules)
-  const persistExamToCloud = useCallback(async (examToSave: Exam, uid: string) => {
-    const clean = sanitizeExamPayload(examToSave, uid);
-    const path = `exams/${clean.id}`;
-    const alreadyInCloud = cloudExamIdsRef.current.has(clean.id);
+  // 2. Save exam helper (Serialized per examId; strictly matches firestore.rules)
+  const persistExamToCloud = useCallback(
+    async (examToSave: Exam, uid: string): Promise<boolean> => {
+      const clean = sanitizeExamPayload(examToSave, uid);
+      const path = `exams/${clean.id}`;
+      const previous = writeQueueRef.current.get(clean.id) || Promise.resolve();
 
-    try {
-      setIsSavingCloud(true);
-      if (alreadyInCloud) {
-        await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
-      } else {
-        const existingSnap = await getDoc(doc(db, 'exams', clean.id));
-        if (existingSnap.exists()) {
-          await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
-        } else {
-          await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, uid));
+      let succeeded = false;
+      const run = previous.catch(() => undefined).then(async () => {
+        const alreadyInCloud = cloudExamIdsRef.current.has(clean.id);
+        setIsSavingCloud(true);
+        try {
+          if (alreadyInCloud) {
+            await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
+          } else {
+            const existingSnap = await getDoc(doc(db, 'exams', clean.id));
+            if (existingSnap.exists()) {
+              await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
+            } else {
+              await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, uid));
+            }
+            cloudExamIdsRef.current.add(clean.id);
+            setCloudExamIds(new Set(cloudExamIdsRef.current));
+          }
+          dirtyExamIdsRef.current.delete(clean.id);
+          setSyncError(null);
+          succeeded = true;
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          setSyncError(`Erro ao salvar "${clean.title}" no Firebase: ${rawMsg}`);
+          notify(`Falha ao sincronizar "${clean.title}": ${rawMsg}`, 'error');
+          try {
+            handleFirestoreError(
+              error,
+              alreadyInCloud ? OperationType.UPDATE : OperationType.WRITE,
+              path
+            );
+          } catch {
+            // logged by handleFirestoreError; surfaced via syncError + toast
+          }
+        } finally {
+          setIsSavingCloud(false);
         }
-        cloudExamIdsRef.current.add(clean.id);
-        setCloudExamIds(new Set(cloudExamIdsRef.current));
-      }
-      dirtyExamIdsRef.current.delete(clean.id);
-    } catch (error) {
-      handleFirestoreError(
-        error,
-        alreadyInCloud ? OperationType.UPDATE : OperationType.WRITE,
-        path
-      );
-    } finally {
-      setIsSavingCloud(false);
-    }
-  }, []);
+      });
+
+      writeQueueRef.current.set(clean.id, run);
+      await run;
+      return succeeded;
+    },
+    [notify]
+  );
 
   // 3. One-time safe migration of local exams/results to Firestore on sign-in
   useEffect(() => {
@@ -359,7 +386,11 @@ function WorkspaceApp() {
         if (cancelled) return;
 
         const existingIds = new Set<string>();
-        cloudSnap.forEach((d) => existingIds.add(d.id));
+        cloudSnap.forEach((d) => {
+          if (!d.metadata.hasPendingWrites) {
+            existingIds.add(d.id);
+          }
+        });
         existingIds.forEach((id) => cloudExamIdsRef.current.add(id));
         setCloudExamIds(new Set(cloudExamIdsRef.current));
 
@@ -382,38 +413,37 @@ function WorkspaceApp() {
           })
           .slice(0, 30);
 
-        if (toUpload.length === 0) return;
+        if (toUpload.length === 0) {
+          if (!cancelled) setCloudLoadedOnce(true);
+          return;
+        }
 
-        setIsSavingCloud(true);
+        toUpload.forEach((ex) => autoAttemptedRef.current.add(ex.id));
+
         let syncedCount = 0;
-        try {
-          for (const rawEx of toUpload) {
-            if (cancelled) return;
-            const clean = sanitizeExamPayload(rawEx, activeUid);
-            await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, activeUid));
-            cloudExamIdsRef.current.add(clean.id);
-            syncedCount += 1;
+        for (const rawEx of toUpload) {
+          if (cancelled) return;
+          const clean = sanitizeExamPayload(rawEx, activeUid);
+          const ok = await persistExamToCloud(clean, activeUid);
+          if (!ok) continue;
+          syncedCount += 1;
 
-            const matchingResults = localResults
-              .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
-              .slice(0, 50);
-            for (const res of matchingResults) {
-              const safeResId = sanitizeSafeId(res.id);
-              const payload = buildResultCreateDoc(
-                { ...res, id: safeResId, examId: clean.id },
-                activeUid
-              );
-              await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
-            }
-          }
-        } finally {
-          if (!cancelled) {
-            setIsSavingCloud(false);
+          const matchingResults = localResults
+            .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
+            .slice(0, 50);
+          for (const res of matchingResults) {
+            const safeResId = sanitizeSafeId(res.id);
+            const payload = buildResultCreateDoc(
+              { ...res, id: safeResId, examId: clean.id },
+              activeUid
+            );
+            await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
           }
         }
 
         if (!cancelled) {
           setCloudExamIds(new Set(cloudExamIdsRef.current));
+          setCloudLoadedOnce(true);
           if (syncedCount > 0) {
             notify(
               `${syncedCount} prova(s) sincronizada(s) com o Firebase! Agora aparece na Vercel e no celular.`,
@@ -423,7 +453,15 @@ function WorkspaceApp() {
         }
       } catch (error) {
         if (!cancelled) {
-          handleFirestoreError(error, OperationType.WRITE, 'exams');
+          const msg = error instanceof Error ? error.message : String(error);
+          setSyncError(`Erro ao sincronizar provas com o Firebase: ${msg}`);
+          setCloudLoadedOnce(true);
+          notify(`Falha ao sincronizar com o Firebase: ${msg}`, 'error');
+          try {
+            handleFirestoreError(error, OperationType.WRITE, 'exams');
+          } catch {
+            // logged by handleFirestoreError
+          }
         }
       }
     })();
@@ -431,7 +469,7 @@ function WorkspaceApp() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, activeUid, notify]);
+  }, [authReady, activeUid, notify, persistExamToCloud]);
 
   // 4. Real-time Firestore listener for Exams
   useEffect(() => {
@@ -445,13 +483,18 @@ function WorkspaceApp() {
 
     const unsubscribe = onSnapshot(
       examsQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
         const cloudIds = new Set<string>();
         const cloudExams: Exam[] = [];
 
         snapshot.forEach((docSnap) => {
           const d = docSnap.data();
-          cloudIds.add(docSnap.id);
+          const isServerConfirmed =
+            !docSnap.metadata.hasPendingWrites || cloudExamIdsRef.current.has(docSnap.id);
+          if (isServerConfirmed) {
+            cloudIds.add(docSnap.id);
+          }
           cloudExams.push(
             sanitizeExamPayload(
               {
@@ -471,6 +514,9 @@ function WorkspaceApp() {
 
         cloudExamIdsRef.current = cloudIds;
         setCloudExamIds(cloudIds);
+        if (!snapshot.metadata.fromCache) {
+          setCloudLoadedOnce(true);
+        }
 
         if (cloudExams.length > 0) {
           cloudExams.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
@@ -504,6 +550,33 @@ function WorkspaceApp() {
 
     return () => unsubscribe();
   }, [authReady, activeUid]);
+
+  // 4b. Automatically upload any customized local exams that aren't in Firestore yet
+  useEffect(() => {
+    if (!authReady || !activeUid || !cloudLoadedOnce) return;
+
+    const missing = exams.filter(
+      (ex) =>
+        !cloudExamIds.has(ex.id) &&
+        !deletedExamIdsRef.current.has(ex.id) &&
+        !isUnmodifiedDefaultExam(ex) &&
+        !autoAttemptedRef.current.has(ex.id)
+    );
+
+    if (missing.length === 0) return;
+
+    missing.forEach((ex) => autoAttemptedRef.current.add(ex.id));
+    void (async () => {
+      let uploaded = 0;
+      for (const ex of missing.slice(0, 20)) {
+        const ok = await persistExamToCloud(ex, activeUid);
+        if (ok) uploaded += 1;
+      }
+      if (uploaded > 0) {
+        notify(`${uploaded} prova(s) sincronizada(s) automaticamente com o Firebase.`, 'success');
+      }
+    })();
+  }, [authReady, activeUid, cloudLoadedOnce, exams, cloudExamIds, persistExamToCloud, notify]);
 
   // 5. Real-time Firestore listener for Active Exam Results
   const activeExamInCloud = Boolean(activeExamId && cloudExamIds.has(activeExamId));
@@ -845,6 +918,9 @@ function WorkspaceApp() {
       return;
     }
 
+    autoAttemptedRef.current.clear();
+    setSyncError(null);
+
     const targets = examsRef.current.filter(
       (ex) => !cloudExamIdsRef.current.has(ex.id) || dirtyExamIdsRef.current.has(ex.id)
     );
@@ -854,8 +930,8 @@ function WorkspaceApp() {
     let count = 0;
     try {
       for (const ex of listToSync.slice(0, 30)) {
-        await persistExamToCloud(ex, activeUid);
-        count += 1;
+        const ok = await persistExamToCloud(ex, activeUid);
+        if (ok) count += 1;
 
         const matchingResults = resultsRef.current
           .filter((r) => r.examId === ex.id)
@@ -868,10 +944,16 @@ function WorkspaceApp() {
           );
         }
       }
-      notify(
-        `${count} prova(s) sincronizada(s) com o Firebase! Abra na Vercel com a mesma conta Google.`,
-        'success'
-      );
+      if (count > 0) {
+        notify(
+          `${count} prova(s) sincronizada(s) com o Firebase! Abra na Vercel com a mesma conta Google.`,
+          'success'
+        );
+      }
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      setSyncError(`Erro na sincronização com o Firebase: ${rawMsg}`);
+      notify(`Falha ao sincronizar: ${rawMsg}`, 'error');
     } finally {
       setIsSavingCloud(false);
     }
@@ -1026,13 +1108,20 @@ function WorkspaceApp() {
           </div>
         )}
 
-        {authReady && verifiedUser && exams.some((e) => !cloudExamIds.has(e.id)) && (
+        {authReady && verifiedUser && (syncError || (cloudLoadedOnce && exams.some((e) => !cloudExamIds.has(e.id) && !isUnmodifiedDefaultExam(e)))) && (
           <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs sm:text-sm text-amber-950">
-              <strong>
-                {exams.filter((e) => !cloudExamIds.has(e.id)).length} prova(s) feita(s) aqui
-              </strong>{' '}
-              ainda estão só neste navegador. Clique ao lado para enviar todas para o Firebase.
+              {syncError ? (
+                <span>{syncError}</span>
+              ) : (
+                <>
+                  <strong>
+                    {exams.filter((e) => !cloudExamIds.has(e.id) && !isUnmodifiedDefaultExam(e)).length}{' '}
+                    prova(s) feita(s) aqui
+                  </strong>{' '}
+                  aguardando envio para o Firebase.
+                </>
+              )}
             </div>
             <button
               type="button"
