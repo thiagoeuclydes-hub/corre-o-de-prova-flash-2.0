@@ -1,17 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Download,
+  FileBarChart2,
   FileSpreadsheet,
+  Image as ImageIcon,
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type { Exam, ExamResult } from '../types';
+import { getExamPhotoIds, getSheetPhoto } from '../lib/photoStore';
+import { CorrectionReportModal } from './CorrectionReportModal';
 
 interface ResultsTabProps {
   exam: Exam;
   allExams: Exam[];
   results: ExamResult[];
+  autoOpenReport?: boolean;
+  onReportOpened?: () => void;
   onDeleteResult: (resultId: string) => void;
   onClearExamResults: () => void;
   onImportBackup: (data: { exams?: Exam[]; results?: ExamResult[] }) => Promise<void>;
@@ -25,6 +32,8 @@ export function ResultsTab({
   exam,
   allExams,
   results,
+  autoOpenReport = false,
+  onReportOpened,
   onDeleteResult,
   onClearExamResults,
   onImportBackup,
@@ -34,11 +43,43 @@ export function ResultsTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('recent');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [photoIds, setPhotoIds] = useState<Set<string>>(() => new Set());
+  const [viewingPhoto, setViewingPhoto] = useState<{
+    result: ExamResult;
+    dataUrl: string;
+  } | null>(null);
 
   const examResults = useMemo(
     () => results.filter((r) => r.examId === exam.id),
     [results, exam.id]
   );
+
+  useEffect(() => {
+    let active = true;
+    void getExamPhotoIds(exam.id).then((ids) => {
+      if (active) setPhotoIds(ids);
+    });
+    return () => {
+      active = false;
+    };
+  }, [exam.id, examResults.length]);
+
+  useEffect(() => {
+    if (autoOpenReport) {
+      setReportOpen(true);
+      onReportOpened?.();
+    }
+  }, [autoOpenReport, onReportOpened]);
+
+  const handleOpenPhoto = async (result: ExamResult) => {
+    const stored = await getSheetPhoto(result.id);
+    if (!stored) {
+      onNotify('A foto deste cartão não está salva neste aparelho.', 'info');
+      return;
+    }
+    setViewingPhoto({ result, dataUrl: stored.dataUrl });
+  };
 
   const filteredResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -164,6 +205,16 @@ export function ResultsTab({
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
+            disabled={examResults.length === 0}
+            onClick={() => setReportOpen(true)}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <FileBarChart2 className="w-4 h-4" />
+            <span>Relatório das Correções</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportCsv}
             className="px-3.5 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
           >
@@ -235,7 +286,7 @@ export function ResultsTab({
           </p>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
             Fotografe ou envie os cartões-resposta na aba de leitura óptica para acompanhar as
-            notas e os acertos por questão em tempo real.
+            notas e gerar o relatório completo da turma.
           </p>
           <button
             type="button"
@@ -326,6 +377,7 @@ export function ResultsTab({
                   {filteredResults.map((r) => {
                     const passed = r.score >= r.totalScore * 0.6;
                     const isExpanded = expandedId === r.id;
+                    const hasPhoto = photoIds.has(r.id);
                     return (
                       <tr key={r.id} className="hover:bg-slate-50 align-top">
                         <td className="py-3 px-2">
@@ -365,21 +417,76 @@ export function ResultsTab({
                             {r.score.toFixed(1)}
                           </span>
                         </td>
-                        <td className="py-3 px-2 text-right">
-                          <button
-                            type="button"
-                            onClick={() => onDeleteResult(r.id)}
-                            title="Excluir nota"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                        <td className="py-3 px-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {hasPhoto && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenPhoto(r)}
+                                title="Ver foto do cartão"
+                                className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 transition-colors"
+                              >
+                                <ImageIcon className="w-4 h-4" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onDeleteResult(r.id)}
+                              title="Excluir nota"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CorrectionReportModal
+        isOpen={reportOpen}
+        exam={exam}
+        examResults={examResults}
+        photoIds={photoIds}
+        onViewPhoto={(res) => void handleOpenPhoto(res)}
+        onNotify={onNotify}
+        onClose={() => setReportOpen(false)}
+      />
+
+      {viewingPhoto && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {viewingPhoto.result.studentName}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Nota: <strong>{viewingPhoto.result.score.toFixed(1)}</strong> · Acertos:{' '}
+                  {viewingPhoto.result.correctCount}/{viewingPhoto.result.totalQuestions}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewingPhoto(null)}
+                aria-label="Fechar foto"
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto bg-slate-950 p-3 flex items-center justify-center">
+              <img
+                src={viewingPhoto.dataUrl}
+                alt={`Cartão de ${viewingPhoto.result.studentName}`}
+                className="max-w-full max-h-[72vh] object-contain rounded"
+              />
             </div>
           </div>
         </div>

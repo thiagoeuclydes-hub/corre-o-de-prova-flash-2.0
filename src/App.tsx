@@ -44,13 +44,18 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TopBar } from './components/TopBar';
 import { ExamBuilderTab } from './components/ExamBuilderTab';
-import { ScannerTab } from './components/ScannerTab';
+import { ScannerTab, type SaveResultOptions } from './components/ScannerTab';
 import { ResultsTab } from './components/ResultsTab';
 import { GuideTab } from './components/GuideTab';
 import { ExamsModal } from './components/ExamsModal';
 import { ShareExamModal } from './components/ShareExamModal';
 import { AuthHelpModal } from './components/AuthHelpModal';
 import { decodeExamTransferInput, decodeExamsTransferInput } from './lib/transfer';
+import {
+  deleteExamSheetPhotos,
+  deleteSheetPhoto,
+  saveSheetPhoto,
+} from './lib/photoStore';
 
 const STORAGE_EXAMS_KEY = 'prova_flash_exams_v1';
 const STORAGE_ACTIVE_KEY = 'prova_flash_active_exam_v1';
@@ -270,6 +275,7 @@ function WorkspaceApp() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [examsModalOpen, setExamsModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [autoOpenReport, setAutoOpenReport] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmState, setConfirmState] = useState<{
     title: string;
@@ -803,11 +809,14 @@ function WorkspaceApp() {
     });
   };
 
-  const handleSelectExamByCode = async (code: string): Promise<Exam | null> => {
+  const handleSelectExamByCode = async (
+    code: string,
+    selectInUi = true
+  ): Promise<Exam | null> => {
     const cleanCode = sanitizeExamCode(code);
-    const found = exams.find((e) => e.id === cleanCode);
+    const found = examsRef.current.find((e) => e.id === cleanCode);
     if (found) {
-      setActiveExamId(found.id);
+      if (selectInUi) setActiveExamId(found.id);
       return found;
     }
 
@@ -835,7 +844,7 @@ function WorkspaceApp() {
           cloudExamIdsRef.current.add(loaded.id);
           setCloudExamIds(new Set(cloudExamIdsRef.current));
           setExams((prev) => [loaded, ...prev.filter((e) => e.id !== loaded.id)]);
-          setActiveExamId(loaded.id);
+          if (selectInUi) setActiveExamId(loaded.id);
           return loaded;
         }
       } catch (error) {
@@ -847,7 +856,8 @@ function WorkspaceApp() {
   };
 
   const handleSaveResult = async (
-    resultInput: Omit<ExamResult, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+    resultInput: Omit<ExamResult, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+    options?: SaveResultOptions
   ): Promise<boolean> => {
     const resultId = crypto.randomUUID();
     const record: ExamResult = {
@@ -857,8 +867,12 @@ function WorkspaceApp() {
       createdAtMs: Date.now(),
     };
 
+    if (options?.photoDataUrl) {
+      await saveSheetPhoto(resultId, record.examId, options.photoDataUrl, record.studentName);
+    }
+
     if (activeUid) {
-      const targetExam = exams.find((e) => e.id === record.examId) || activeExam;
+      const targetExam = examsRef.current.find((e) => e.id === record.examId) || activeExam;
       if (targetExam && !cloudExamIdsRef.current.has(targetExam.id)) {
         await persistExamToCloud(targetExam, activeUid);
       }
@@ -874,7 +888,9 @@ function WorkspaceApp() {
     }
 
     setResults((prev) => [record, ...prev.filter((r) => r.id !== resultId)]);
-    notify(`Nota de ${record.studentName} salva!`, 'success');
+    if (!options?.silent) {
+      notify(`Nota de ${record.studentName} salva!`, 'success');
+    }
     return true;
   };
 
@@ -893,6 +909,7 @@ function WorkspaceApp() {
             handleFirestoreError(error, OperationType.DELETE, `exams/${examId}/results/${resultId}`);
           }
         }
+        await deleteSheetPhoto(resultId);
         setResults((prev) => prev.filter((r) => r.id !== resultId));
         notify('Nota removida.', 'info');
       },
@@ -926,6 +943,7 @@ function WorkspaceApp() {
             );
           }
         }
+        await deleteExamSheetPhotos(activeExam.id);
         setResults((prev) => prev.filter((r) => r.examId !== activeExam.id));
         notify('Resultados da turma apagados.', 'info');
       },
@@ -1194,6 +1212,13 @@ function WorkspaceApp() {
             }}
             onSelectExamByCode={handleSelectExamByCode}
             onSaveResult={handleSaveResult}
+            onOpenReport={(targetExamId) => {
+              if (targetExamId && examsRef.current.some((e) => e.id === targetExamId)) {
+                setActiveExamId(targetExamId);
+              }
+              setAutoOpenReport(true);
+              setActiveTab('resultados');
+            }}
             onNotify={notify}
           />
         )}
@@ -1203,6 +1228,8 @@ function WorkspaceApp() {
             exam={activeExam}
             allExams={exams}
             results={results}
+            autoOpenReport={autoOpenReport}
+            onReportOpened={() => setAutoOpenReport(false)}
             onDeleteResult={handleDeleteResult}
             onClearExamResults={handleClearExamResults}
             onImportBackup={handleImportBackup}
