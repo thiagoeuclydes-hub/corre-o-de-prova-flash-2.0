@@ -18,12 +18,13 @@ export function AnswerBadges({
       <div className="flex flex-wrap gap-1.5">
         {answers.map((ans, idx) => {
           const q = questions.find((item) => Number(item.num) === Number(ans.num)) || questions[idx];
-          const numLabel = String(ans.num).padStart(2, '0');
+          const num = Number(ans.num) || idx + 1;
 
           if (q?.type === 'open' || ans.type === 'open') {
             const pct = Math.round((ans.openScore || 0) * 100);
             const isOk = (ans.openScore || 0) >= 0.7;
             const isPartial = !isOk && (ans.openScore || 0) > 0;
+            const gab = q?.expectedAnswer ? q.expectedAnswer.slice(0, 16) : 'Livre';
             const cls = isOk
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : isPartial
@@ -40,8 +41,9 @@ export function AnswerBadges({
                 }
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${cls}`}
               >
-                <span>{numLabel}:</span>
+                <span>{num}.</span>
                 <span>{pct}%</span>
+                <span className="font-normal opacity-85">(Gab:{gab})</span>
                 <span>{isOk ? '✓' : isPartial ? '~' : '✗'}</span>
               </span>
             );
@@ -56,8 +58,8 @@ export function AnswerBadges({
               key={ans.num}
               title={
                 isOk
-                  ? `Questão ${numLabel}: Correta (${selected})`
-                  : `Questão ${numLabel}: Marcada ${selected || 'em branco'} · Gabarito ${official}`
+                  ? `Questão ${num}: Correta (${selected})`
+                  : `Questão ${num}: Marcada ${selected || 'em branco'} · Gabarito ${official}`
               }
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${
                 isOk
@@ -65,12 +67,10 @@ export function AnswerBadges({
                   : 'bg-rose-50 border-rose-200 text-rose-800'
               }`}
             >
-              <span>{numLabel}:</span>
-              <span>{selected || '–'}</span>
+              <span>{num}.</span>
+              <span>{selected || '-'}</span>
+              {official && <span className="font-normal opacity-85">(Gab:{official})</span>}
               <span>{isOk ? '✓' : '✗'}</span>
-              {!isOk && official && (
-                <span className="text-[10px] font-normal opacity-80">({official})</span>
-              )}
             </span>
           );
         })}
@@ -83,9 +83,7 @@ export function AnswerBadges({
               .filter((a) => a.type === 'open' && (a.writtenText || a.feedback))
               .map((a) => (
                 <div key={a.num}>
-                  <span className="font-mono font-bold text-slate-800">
-                    Q{String(a.num).padStart(2, '0')}:
-                  </span>{' '}
+                  <span className="font-mono font-bold text-slate-800">{a.num}.</span>{' '}
                   <span className="font-mono uppercase text-slate-900">
                     {a.writtenText || '(Em branco)'}
                   </span>

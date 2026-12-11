@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   FileBarChart2,
+  FileDown,
   FileSpreadsheet,
   Image as ImageIcon,
   Search,
@@ -11,6 +12,11 @@ import {
 } from 'lucide-react';
 import type { Exam, ExamResult } from '../types';
 import { getExamPhotoIds, getSheetPhoto } from '../lib/photoStore';
+import {
+  downloadClassReportPdf,
+  downloadExamResultsCsv,
+  downloadStudentResultPdf,
+} from '../lib/reportExport';
 import { CorrectionReportModal } from './CorrectionReportModal';
 import { AnswerBadges } from './AnswerBadges';
 
@@ -138,22 +144,23 @@ export function ResultsTab({
       onNotify('Nenhum resultado para exportar nesta prova.', 'warning');
       return;
     }
-    const header = 'Aluno,Matricula,Turma,Acertos,Total Questoes,Nota\n';
-    const rows = examResults
-      .map(
-        (r) =>
-          `"${r.studentName}","${r.studentCode || ''}","${exam.studentClass}",${r.correctCount},${r.totalQuestions},${r.score.toFixed(1)}`
-      )
-      .join('\n');
-    const blob = new Blob(['\uFEFF' + header + rows], {
-      type: 'text/csv;charset=utf-8;',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `notas_${exam.id}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadExamResultsCsv(exam, examResults);
+    onNotify('Planilha baixada com gabarito, acertos, erros e pontuação!', 'success');
+  };
+
+  const handleDownloadClassPdf = () => {
+    if (examResults.length === 0) {
+      onNotify('Nenhum resultado para gerar o PDF nesta prova.', 'warning');
+      return;
+    }
+    downloadClassReportPdf(exam, examResults);
+    onNotify('Relatório da turma em PDF baixado!', 'success');
+  };
+
+  const handleDownloadStudentPdf = async (result: ExamResult) => {
+    const stored = await getSheetPhoto(result.id);
+    downloadStudentResultPdf(exam, result, { photoDataUrl: stored?.dataUrl || null });
+    onNotify(`Comprovante PDF de ${result.studentName} baixado!`, 'success');
   };
 
   const handleExportJson = () => {
@@ -211,16 +218,27 @@ export function ResultsTab({
             className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
           >
             <FileBarChart2 className="w-4 h-4" />
-            <span>Relatório das Correções</span>
+            <span>Relatório Completo</span>
           </button>
 
           <button
             type="button"
+            disabled={examResults.length === 0}
+            onClick={handleDownloadClassPdf}
+            className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Baixar PDF</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={examResults.length === 0}
             onClick={handleExportCsv}
-            className="px-3.5 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            className="px-3.5 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
           >
             <FileSpreadsheet className="w-4 h-4" />
-            <span>Exportar CSV</span>
+            <span>Baixar Planilha</span>
           </button>
 
           <button
@@ -412,6 +430,15 @@ export function ResultsTab({
                         </td>
                         <td className="py-3 px-2 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadStudentPdf(r)}
+                              title="Baixar comprovante da prova corrigida em PDF"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-semibold transition-colors"
+                            >
+                              <FileDown className="w-3.5 h-3.5" />
+                              <span>PDF</span>
+                            </button>
                             {hasPhoto && (
                               <button
                                 type="button"

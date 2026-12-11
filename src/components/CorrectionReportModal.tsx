@@ -2,11 +2,19 @@ import { useMemo, useState } from 'react';
 import {
   Check,
   Copy,
+  FileDown,
+  FileSpreadsheet,
   Image as ImageIcon,
   Printer,
   X,
 } from 'lucide-react';
 import type { Exam, ExamResult } from '../types';
+import { getSheetPhoto } from '../lib/photoStore';
+import {
+  downloadClassReportPdf,
+  downloadExamResultsCsv,
+  downloadStudentResultPdf,
+} from '../lib/reportExport';
 import { AnswerBadges } from './AnswerBadges';
 
 interface CorrectionReportModalProps {
@@ -190,12 +198,14 @@ export function CorrectionReportModal({
               .map((ans, qIdx) => {
                 const q = exam.questions[qIdx];
                 if (!q) return '';
+                const num = Number(ans.num) || qIdx + 1;
                 if (q.type === 'open') {
                   const ok = (ans.openScore || 0) >= 0.7;
-                  return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${Math.round((ans.openScore || 0) * 100)}%${ok ? '✓' : '✗'}</span>`;
+                  const gab = escapeHtml((q.expectedAnswer || 'Livre').slice(0, 14));
+                  return `<span class="ans-tag ${ok ? 'ok' : 'err'}">${num}. ${Math.round((ans.openScore || 0) * 100)}% (Gab:${gab}) ${ok ? '✓' : '✗'}</span>`;
                 }
                 const ok = ans.selected !== '' && ans.selected === q.answer;
-                return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${escapeHtml(ans.selected || '-')}${ok ? '✓' : `✗(${escapeHtml(q.answer)})`}</span>`;
+                return `<span class="ans-tag ${ok ? 'ok' : 'err'}">${num}. ${escapeHtml(ans.selected || '-')} (Gab:${escapeHtml(q.answer)}) ${ok ? '✓' : '✗'}</span>`;
               })
               .join('')}</div>`
           : '';
@@ -420,6 +430,46 @@ export function CorrectionReportModal({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => {
+                downloadExamResultsCsv(exam, sortedResults, passPercent);
+                onNotify('Planilha detalhada baixada!', 'success');
+              }}
+              disabled={examResults.length === 0}
+              className="px-3 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Baixar Planilha</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                downloadClassReportPdf(exam, examResults, {
+                  passPercent,
+                  sortMode,
+                  includeAnswersDetail,
+                });
+                onNotify('Relatório em PDF baixado!', 'success');
+              }}
+              disabled={examResults.length === 0}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <FileDown className="w-4 h-4" />
+              <span>Baixar PDF</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePrintReport}
+              disabled={examResults.length === 0}
+              className="px-3 py-2 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Imprimir</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleCopySummary}
               className="px-3 py-2 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
@@ -428,17 +478,7 @@ export function CorrectionReportModal({
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
-              <span>{copiedSummary ? 'Copiado!' : 'Copiar Resumo'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handlePrintReport}
-              disabled={examResults.length === 0}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Printer className="w-4 h-4" />
-              <span>Imprimir / Salvar PDF</span>
+              <span>{copiedSummary ? 'Copiado!' : 'Copiar'}</span>
             </button>
 
             <button
@@ -571,6 +611,30 @@ export function CorrectionReportModal({
                 </div>
               </div>
 
+              {/* Gabarito Oficial de Comprovação */}
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-indigo-900 uppercase tracking-wide">
+                    Gabarito Oficial (Comprovação)
+                  </span>
+                  <span className="font-mono text-indigo-700 font-semibold">
+                    Valor por questão:{' '}
+                    {(exam.totalScore / Math.max(1, exam.questions.length)).toFixed(2)} pts
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {exam.questions.map((q) => (
+                    <span
+                      key={q.num}
+                      className="px-2 py-0.5 rounded bg-white border border-indigo-200 text-[11px] font-mono font-semibold text-indigo-950"
+                    >
+                      Q{String(q.num).padStart(2, '0')}:{' '}
+                      {q.type === 'open' ? q.expectedAnswer || 'Livre' : q.answer}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
               {/* Tabela de Correções por Aluno */}
               <section className="space-y-3">
                 <h3 className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-2">
@@ -586,7 +650,7 @@ export function CorrectionReportModal({
                         <th className="py-2.5 px-3 text-right">Acertos</th>
                         <th className="py-2.5 px-3 text-right">Nota</th>
                         <th className="py-2.5 px-3">Situação</th>
-                        <th className="py-2.5 px-3 text-right">Foto</th>
+                        <th className="py-2.5 px-3 text-right">Comprovante</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -640,18 +704,33 @@ export function CorrectionReportModal({
                               </span>
                             </td>
                             <td className="py-3 px-3 text-right whitespace-nowrap">
-                              {hasPhoto ? (
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => onViewPhoto(r)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold transition-colors"
+                                  onClick={async () => {
+                                    const stored = await getSheetPhoto(r.id);
+                                    downloadStudentResultPdf(exam, r, {
+                                      passPercent,
+                                      photoDataUrl: stored?.dataUrl || null,
+                                    });
+                                    onNotify(`PDF de ${r.studentName} baixado!`, 'success');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold transition-colors"
                                 >
-                                  <ImageIcon className="w-3.5 h-3.5" />
-                                  <span>Ver</span>
+                                  <FileDown className="w-3.5 h-3.5" />
+                                  <span>PDF</span>
                                 </button>
-                              ) : (
-                                <span className="text-slate-400">—</span>
-                              )}
+                                {hasPhoto && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onViewPhoto(r)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold transition-colors"
+                                  >
+                                    <ImageIcon className="w-3.5 h-3.5" />
+                                    <span>Foto</span>
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
