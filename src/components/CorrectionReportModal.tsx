@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Exam, ExamResult } from '../types';
+import { AnswerBadges } from './AnswerBadges';
 
 interface CorrectionReportModalProps {
   isOpen: boolean;
@@ -191,10 +192,10 @@ export function CorrectionReportModal({
                 if (!q) return '';
                 if (q.type === 'open') {
                   const ok = (ans.openScore || 0) >= 0.7;
-                  return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${Math.round((ans.openScore || 0) * 100)}%</span>`;
+                  return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${Math.round((ans.openScore || 0) * 100)}%${ok ? '✓' : '✗'}</span>`;
                 }
                 const ok = ans.selected !== '' && ans.selected === q.answer;
-                return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${escapeHtml(ans.selected || '-')}</span>`;
+                return `<span class="ans-tag ${ok ? 'ok' : 'err'}">Q${String(ans.num).padStart(2, '0')}:${escapeHtml(ans.selected || '-')}${ok ? '✓' : `✗(${escapeHtml(q.answer)})`}</span>`;
               })
               .join('')}</div>`
           : '';
@@ -608,30 +609,12 @@ export function CorrectionReportModal({
                               </div>
 
                               {includeAnswersDetail && (
-                                <div className="flex flex-wrap gap-1 mt-1.5">
-                                  {r.answers.map((ans, qIdx) => {
-                                    const q = exam.questions[qIdx];
-                                    if (!q) return null;
-                                    const isOk =
-                                      q.type === 'open'
-                                        ? (ans.openScore || 0) >= 0.7
-                                        : ans.selected !== '' && ans.selected === q.answer;
-                                    return (
-                                      <span
-                                        key={ans.num}
-                                        className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${
-                                          isOk
-                                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                            : 'bg-rose-50 border-rose-200 text-rose-800'
-                                        }`}
-                                      >
-                                        Q{String(ans.num).padStart(2, '0')}:
-                                        {q.type === 'open'
-                                          ? `${Math.round((ans.openScore || 0) * 100)}%`
-                                          : ans.selected || '-'}
-                                      </span>
-                                    );
-                                  })}
+                                <div className="mt-1.5">
+                                  <AnswerBadges
+                                    answers={r.answers}
+                                    questions={exam.questions}
+                                    showOpenDetails
+                                  />
                                 </div>
                               )}
                             </td>

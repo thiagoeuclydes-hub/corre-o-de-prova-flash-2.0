@@ -12,6 +12,7 @@ import {
 import type { Exam, ExamResult } from '../types';
 import { getExamPhotoIds, getSheetPhoto } from '../lib/photoStore';
 import { CorrectionReportModal } from './CorrectionReportModal';
+import { AnswerBadges } from './AnswerBadges';
 
 interface ResultsTabProps {
   exam: Exam;
@@ -393,21 +394,13 @@ export function ResultsTab({
                               #{r.studentCode}
                             </span>
                           )}
-                          {isExpanded && (
-                            <div className="mt-2 pt-2 border-t border-slate-200 flex flex-wrap gap-1.5">
-                              {r.answers.map((ans) => (
-                                <span
-                                  key={ans.num}
-                                  className="text-[11px] font-mono text-slate-700 bg-slate-100 px-2 py-0.5 rounded"
-                                >
-                                  Q{String(ans.num).padStart(2, '0')}:{' '}
-                                  {ans.type === 'open'
-                                    ? `${Math.round((ans.openScore || 0) * 100)}%`
-                                    : ans.selected || '-'}
-                                </span>
-                              ))}
-                            </div>
-                          )}
+                          <div className="mt-2">
+                            <AnswerBadges
+                              answers={r.answers}
+                              questions={exam.questions}
+                              showOpenDetails={isExpanded}
+                            />
+                          </div>
                         </td>
                         <td className="py-3 px-2 text-right font-mono text-slate-700 tabular-nums">
                           {r.correctCount}/{r.totalQuestions}

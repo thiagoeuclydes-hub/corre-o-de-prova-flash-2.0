@@ -24,6 +24,7 @@ import {
   type ExamResult,
   type ScannedAnswer,
 } from '../types';
+import { AnswerBadges } from './AnswerBadges';
 
 export interface SaveResultOptions {
   photoDataUrl?: string;
@@ -1059,79 +1060,92 @@ export function ScannerTab({
 
               {/* Lista de fotos do lote */}
               <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
-                {batchItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={item.dataUrl}
-                        alt={item.fileName}
-                        className="w-14 h-18 object-cover rounded-lg border border-slate-200 bg-slate-100 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                          {item.studentName || item.fileName}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate mt-0.5">
-                          Prova: <span className="font-mono font-semibold">{item.examId}</span>
-                          {item.studentCode ? ` · Mat: #${item.studentCode}` : ''}
-                          {item.detectedQr ? ' · QR detectado' : ' · Prova ativa'}
-                        </p>
-                        {item.errorMessage && (
-                          <p className="text-xs text-rose-600 mt-1">{item.errorMessage}</p>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 shrink-0 ml-auto">
-                      {item.status === 'queued' && (
-                        <span className="px-2.5 py-1 rounded-md bg-slate-100 text-slate-600 text-xs font-semibold">
-                          Na fila
-                        </span>
-                      )}
-
-                      {item.status === 'processing' && (
-                        <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold flex items-center gap-1.5">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Corrigindo...</span>
-                        </span>
-                      )}
-
-                      {(item.status === 'saved' || item.status === 'graded') && (
-                        <div className="text-right">
-                          <div className="text-sm font-extrabold font-mono text-slate-900 tabular-nums">
-                            {item.score.toFixed(1)}{' '}
-                            <span className="text-xs font-normal text-slate-500">
-                              / {item.totalScore}
-                            </span>
-                          </div>
-                          <div className="text-[11px] font-semibold text-emerald-700 flex items-center justify-end gap-1">
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>
-                              {item.status === 'saved'
-                                ? `Salva · ${item.correctCount}/${item.totalQuestions}`
-                                : `Lida · ${item.correctCount}/${item.totalQuestions}`}
-                            </span>
+                {batchItems.map((item) => {
+                  const itemExam = allExams.find((e) => e.id === item.examId) || exam;
+                  return (
+                    <div key={item.id} className="py-3 space-y-2.5">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={item.dataUrl}
+                            alt={item.fileName}
+                            className="w-14 h-18 object-cover rounded-lg border border-slate-200 bg-slate-100 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                              {item.studentName || item.fileName}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate mt-0.5">
+                              Prova: <span className="font-mono font-semibold">{item.examId}</span>
+                              {item.studentCode ? ` · Mat: #${item.studentCode}` : ''}
+                              {item.detectedQr ? ' · QR detectado' : ' · Prova ativa'}
+                            </p>
+                            {item.errorMessage && (
+                              <p className="text-xs text-rose-600 mt-1">{item.errorMessage}</p>
+                            )}
                           </div>
                         </div>
-                      )}
 
-                      {item.status === 'error' && (
-                        <button
-                          type="button"
-                          disabled={isBatchProcessing}
-                          onClick={() => handleRetryBatchItem(item.id)}
-                          className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold flex items-center gap-1 transition-colors"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>Tentar novamente</span>
-                        </button>
-                      )}
+                        <div className="flex items-center gap-2.5 shrink-0 ml-auto">
+                          {item.status === 'queued' && (
+                            <span className="px-2.5 py-1 rounded-md bg-slate-100 text-slate-600 text-xs font-semibold">
+                              Na fila
+                            </span>
+                          )}
+
+                          {item.status === 'processing' && (
+                            <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold flex items-center gap-1.5">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Corrigindo...</span>
+                            </span>
+                          )}
+
+                          {(item.status === 'saved' || item.status === 'graded') && (
+                            <div className="text-right">
+                              <div className="text-sm font-extrabold font-mono text-slate-900 tabular-nums">
+                                {item.score.toFixed(1)}{' '}
+                                <span className="text-xs font-normal text-slate-500">
+                                  / {item.totalScore}
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-semibold text-emerald-700 flex items-center justify-end gap-1">
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>
+                                  {item.status === 'saved'
+                                    ? `Salva · ${item.correctCount}/${item.totalQuestions}`
+                                    : `Lida · ${item.correctCount}/${item.totalQuestions}`}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {item.status === 'error' && (
+                            <button
+                              type="button"
+                              disabled={isBatchProcessing}
+                              onClick={() => handleRetryBatchItem(item.id)}
+                              className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold flex items-center gap-1 transition-colors"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Tentar novamente</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {(item.status === 'saved' || item.status === 'graded') &&
+                        item.answers.length > 0 && (
+                          <div className="pl-0 sm:pl-17">
+                            <AnswerBadges
+                              answers={item.answers}
+                              questions={itemExam.questions}
+                              showOpenDetails
+                            />
+                          </div>
+                        )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
