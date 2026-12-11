@@ -9,7 +9,6 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -334,11 +333,18 @@ function WorkspaceApp() {
           if (alreadyInCloud) {
             await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
           } else {
-            const existingSnap = await getDoc(doc(db, 'exams', clean.id));
-            if (existingSnap.exists()) {
-              await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
-            } else {
+            try {
               await setDoc(doc(db, 'exams', clean.id), buildExamCreateDoc(clean, uid));
+            } catch (createErr) {
+              const errCode =
+                createErr && typeof createErr === 'object' && 'code' in createErr
+                  ? String((createErr as { code: unknown }).code)
+                  : '';
+              if (errCode === 'permission-denied') {
+                await updateDoc(doc(db, 'exams', clean.id), buildExamUpdateDoc(clean));
+              } else {
+                throw createErr;
+              }
             }
             cloudExamIdsRef.current.add(clean.id);
             setCloudExamIds(new Set(cloudExamIdsRef.current));
@@ -431,13 +437,24 @@ function WorkspaceApp() {
           const matchingResults = localResults
             .filter((r) => r.examId === rawEx.id || r.examId === clean.id)
             .slice(0, 50);
-          for (const res of matchingResults) {
-            const safeResId = sanitizeSafeId(res.id);
-            const payload = buildResultCreateDoc(
-              { ...res, id: safeResId, examId: clean.id },
-              activeUid
+          if (matchingResults.length > 0) {
+            const existingResSnap = await getDocs(
+              query(
+                collection(db, 'exams', clean.id, 'results'),
+                where('ownerId', '==', activeUid),
+                limit(200)
+              )
             );
-            await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
+            const existingResIds = new Set(existingResSnap.docs.map((d) => d.id));
+            for (const res of matchingResults) {
+              const safeResId = sanitizeSafeId(res.id);
+              if (existingResIds.has(safeResId)) continue;
+              const payload = buildResultCreateDoc(
+                { ...res, id: safeResId, examId: clean.id },
+                activeUid
+              );
+              await setDoc(doc(db, 'exams', clean.id, 'results', safeResId), payload);
+            }
           }
         }
 
@@ -796,12 +813,15 @@ function WorkspaceApp() {
 
     if (activeUid) {
       try {
-        const snap = await getDoc(doc(db, 'exams', cleanCode));
-        if (snap.exists() && snap.data().ownerId === activeUid) {
-          const d = snap.data();
+        const snap = await getDocs(
+          query(collection(db, 'exams'), where('ownerId', '==', activeUid), limit(100))
+        );
+        const matched = snap.docs.find((d) => d.id === cleanCode);
+        if (matched) {
+          const d = matched.data();
           const loaded = sanitizeExamPayload(
             {
-              id: snap.id,
+              id: matched.id,
               ownerId: activeUid,
               title: String(d.title || 'Avaliação'),
               subject: String(d.subject || 'Geral'),
@@ -819,7 +839,7 @@ function WorkspaceApp() {
           return loaded;
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `exams/${cleanCode}`);
+        handleFirestoreError(error, OperationType.LIST, `exams/${cleanCode}`);
       }
     }
 
@@ -931,17 +951,29 @@ function WorkspaceApp() {
     try {
       for (const ex of listToSync.slice(0, 30)) {
         const ok = await persistExamToCloud(ex, activeUid);
-        if (ok) count += 1;
+        if (!ok) continue;
+        count += 1;
 
         const matchingResults = resultsRef.current
           .filter((r) => r.examId === ex.id)
           .slice(0, 50);
-        for (const res of matchingResults) {
-          const safeResId = sanitizeSafeId(res.id);
-          await setDoc(
-            doc(db, 'exams', ex.id, 'results', safeResId),
-            buildResultCreateDoc({ ...res, id: safeResId, examId: ex.id }, activeUid)
+        if (matchingResults.length > 0) {
+          const existingResSnap = await getDocs(
+            query(
+              collection(db, 'exams', ex.id, 'results'),
+              where('ownerId', '==', activeUid),
+              limit(200)
+            )
           );
+          const existingResIds = new Set(existingResSnap.docs.map((d) => d.id));
+          for (const res of matchingResults) {
+            const safeResId = sanitizeSafeId(res.id);
+            if (existingResIds.has(safeResId)) continue;
+            await setDoc(
+              doc(db, 'exams', ex.id, 'results', safeResId),
+              buildResultCreateDoc({ ...res, id: safeResId, examId: ex.id }, activeUid)
+            );
+          }
         }
       }
       if (count > 0) {
