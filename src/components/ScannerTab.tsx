@@ -324,7 +324,13 @@ export function ScannerTab({
 
       const data = (await response.json()) as ApiGradeResponse;
       if (!response.ok) {
-        throw new Error(data.error || `Erro no servidor (${response.status})`);
+        const apiErr = new Error(data.error || `Erro no servidor (${response.status})`) as Error & {
+          isQuota?: boolean;
+        };
+        if (response.status === 429) {
+          apiErr.isQuota = true;
+        }
+        throw apiErr;
       }
       return data;
     },
@@ -391,6 +397,8 @@ export function ScannerTab({
       let errorCount = 0;
       let lastExamId = exam.id;
       let authStopped = false;
+      let quotaStopped = false;
+      let quotaMessage = '';
       let cursor = 0;
       const resolvedExams = new Map<string, Exam>(allExams.map((e) => [e.id, e]));
       const examLookupPromises = new Map<string, Promise<Exam | null>>();
@@ -414,7 +422,7 @@ export function ScannerTab({
       };
 
       const runWorker = async () => {
-        while (!authStopped) {
+        while (!authStopped && !quotaStopped) {
           const idx = cursor;
           cursor += 1;
           if (idx >= queued.length) return;
@@ -490,6 +498,21 @@ export function ScannerTab({
               );
               return;
             }
+            if (err && typeof err === 'object' && 'isQuota' in err) {
+              const msg =
+                err instanceof Error ? err.message : 'Limite diário gratuito da IA atingido.';
+              if (!quotaStopped) {
+                quotaStopped = true;
+                quotaMessage = msg;
+              }
+              errorCount += 1;
+              setBatchItems((prev) =>
+                prev.map((p) =>
+                  p.id === item.id ? { ...p, status: 'error', errorMessage: msg } : p
+                )
+              );
+              return;
+            }
             errorCount += 1;
             const msg = err instanceof Error ? err.message : 'Erro ao processar foto.';
             setBatchItems((prev) =>
@@ -509,7 +532,9 @@ export function ScannerTab({
           await onSelectExamByCode(lastExamId, true);
         }
 
-        if (correctedCount > 0) {
+        if (quotaStopped) {
+          onNotify(quotaMessage || 'Limite diário gratuito da IA atingido.', 'warning');
+        } else if (correctedCount > 0) {
           if (autoSaveEnabled) {
             onNotify(
               `${savedCount} gabarito(s) corrigido(s) e salvo(s)!${

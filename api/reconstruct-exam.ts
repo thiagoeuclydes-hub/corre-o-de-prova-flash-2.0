@@ -1,5 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { reconstructExamFromImages, type ReconstructImagePart } from '../lib/grader.js';
+import {
+  GraderHttpError,
+  reconstructExamFromImages,
+  type ReconstructImagePart,
+} from '../lib/grader.js';
 import { verifyRequestAuth } from '../lib/auth.js';
 import { readJsonBody } from '../lib/api-utils.js';
 
@@ -50,6 +54,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.status(200).json(reconstructed);
   } catch (err) {
     console.error('Erro na função Vercel /api/reconstruct-exam:', err);
+    if (err instanceof GraderHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Erro interno ao analisar a imagem.';
     res.status(500).json({ error: `Falha ao ler a prova na imagem: ${message}` });
   }

@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   gradeAnswerSheet,
+  GraderHttpError,
   reconstructExamFromImages,
   type QuestionInput,
   type ReconstructImagePart,
@@ -98,6 +99,10 @@ app.post('/api/grade', async (req, res) => {
     res.json(parsed);
   } catch (err) {
     console.error('Erro na rota /api/grade:', err);
+    if (err instanceof GraderHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Erro interno ao processar a imagem.';
     res.status(500).json({ error: `Falha na leitura óptica: ${message}` });
   }
@@ -136,6 +141,10 @@ app.post('/api/reconstruct-exam', async (req, res) => {
     res.json(reconstructed);
   } catch (err) {
     console.error('Erro na rota /api/reconstruct-exam:', err);
+    if (err instanceof GraderHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Erro interno ao analisar a imagem.';
     res.status(500).json({ error: `Falha ao ler a prova na imagem: ${message}` });
   }

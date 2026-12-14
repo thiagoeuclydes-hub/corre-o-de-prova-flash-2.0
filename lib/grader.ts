@@ -22,22 +22,64 @@ const ai = new GoogleGenAI({
   },
 });
 
-function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-  if (
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+export class GraderHttpError extends Error {
+  status: number;
+  constructor(message: string, status = 500) {
+    super(message);
+    this.name = 'GraderHttpError';
+    this.status = status;
+  }
+}
+
+function getErrorText(err: unknown): string {
+  return err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+}
+
+function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = getErrorText(err);
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('rate limit')
+  );
+}
+
+function isDailyQuotaError(err: unknown): boolean {
+  const msg = getErrorText(err);
+  return (
+    msg.includes('perday') ||
+    msg.includes('generaterequestsperday') ||
+    msg.includes('free_tier_requests') ||
+    msg.includes('limit: 20')
+  );
+}
+
+function isAuthOrKeyError(err: unknown): boolean {
+  const msg = getErrorText(err);
+  return (
     msg.includes('api_key') ||
     msg.includes('permission_denied') ||
-    msg.includes('invalid') ||
-    msg.includes('400') ||
-    msg.includes('401') ||
+    msg.includes('api key not valid') ||
     msg.includes('403')
-  ) {
+  );
+}
+
+function isRetryableError(err: unknown): boolean {
+  if (isAuthOrKeyError(err) || isDailyQuotaError(err)) {
+    return false;
+  }
+  const msg = getErrorText(err);
+  if (msg.includes('invalid') || msg.includes('400') || msg.includes('401')) {
     return false;
   }
   return true;
 }
 
-async function callGeminiWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function callGeminiWithBackoff<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -53,6 +95,47 @@ async function callGeminiWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2): P
     }
   }
   throw lastError;
+}
+
+async function generateWithModelFallback<T>(
+  runForModel: (model: string, thinkingLevel: ThinkingLevel) => Promise<T>,
+  primaryThinking: ThinkingLevel
+): Promise<T> {
+  try {
+    return await callGeminiWithBackoff(() => runForModel(PRIMARY_MODEL, primaryThinking), 1);
+  } catch (primaryErr) {
+    if (isAuthOrKeyError(primaryErr)) {
+      throw new GraderHttpError(
+        'Chave GEMINI_API_KEY inválida ou sem permissão. Verifique a chave nas Configurações (Secrets) do AI Studio ou Environment Variables da Vercel.',
+        403
+      );
+    }
+
+    if (isQuotaExhaustedError(primaryErr)) {
+      try {
+        return await callGeminiWithBackoff(
+          () => runForModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL),
+          1
+        );
+      } catch (fallbackErr) {
+        if (isQuotaExhaustedError(fallbackErr)) {
+          throw new GraderHttpError(
+            'Limite diário gratuito da IA atingido (cota de 20 requisições/dia no modelo principal e cota reserva esgotadas). Aguarde a renovação da cota ou selecione uma chave de API com faturamento ativo em Configurações > Secrets.',
+            429
+          );
+        }
+        if (isAuthOrKeyError(fallbackErr)) {
+          throw new GraderHttpError(
+            'Chave GEMINI_API_KEY inválida ou sem permissão. Verifique em Configurações > Secrets.',
+            403
+          );
+        }
+        throw fallbackErr;
+      }
+    }
+
+    throw primaryErr;
+  }
 }
 
 export async function gradeAnswerSheet(input: GradeInput) {
@@ -113,41 +196,43 @@ Regras OBJETIVAS (seja direto e conciso):
         note: { type: Type.STRING },
       };
 
-  const response = await callGeminiWithBackoff(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: input.imageBase64,
-            },
-          },
-          { text: prompt },
-        ],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            studentName: { type: Type.STRING },
-            studentCode: { type: Type.STRING },
-            answers: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: answerItemProperties,
-                required: ['n'],
+  const response = await generateWithModelFallback(
+    (model, thinkingLevel) =>
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: input.imageBase64,
               },
             },
-          },
-          required: ['studentName', 'answers'],
+            { text: prompt },
+          ],
         },
-      },
-    })
+        config: {
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              studentName: { type: Type.STRING },
+              studentCode: { type: Type.STRING },
+              answers: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: answerItemProperties,
+                  required: ['n'],
+                },
+              },
+            },
+            required: ['studentName', 'answers'],
+          },
+        },
+      }),
+    ThinkingLevel.LOW
   );
 
   const rawText = (response.text ?? '').trim();
@@ -228,43 +313,45 @@ Analise todas as imagens com máxima atenção e extraia:
 7. "detectedAnswerKey": true se você encontrou respostas do gabarito visíveis nas imagens; false se apenas a estrutura/layout em branco foi encontrada.
 8. "summaryNote": Uma frase curta e amigável em português explicando o que foi lido (ex: "Identifiquei o código PRV-XXXX, título, 10 questões objetivas e todas as respostas marcadas." ou "Identifiquei a prova com 10 questões objetivas, mas o cartão está em branco — basta marcar as letras corretas abaixo.").`;
 
-  const response = await callGeminiWithBackoff(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [...imageParts, { text: prompt }],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            examCode: { type: Type.STRING },
-            title: { type: Type.STRING },
-            subject: { type: Type.STRING },
-            studentClass: { type: Type.STRING },
-            totalScore: { type: Type.NUMBER },
-            detectedAnswerKey: { type: Type.BOOLEAN },
-            summaryNote: { type: Type.STRING },
-            questions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  num: { type: Type.INTEGER },
-                  type: { type: Type.STRING },
-                  answer: { type: Type.STRING },
-                  expectedAnswer: { type: Type.STRING },
+  const response = await generateWithModelFallback(
+    (model, thinkingLevel) =>
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [...imageParts, { text: prompt }],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              examCode: { type: Type.STRING },
+              title: { type: Type.STRING },
+              subject: { type: Type.STRING },
+              studentClass: { type: Type.STRING },
+              totalScore: { type: Type.NUMBER },
+              detectedAnswerKey: { type: Type.BOOLEAN },
+              summaryNote: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    num: { type: Type.INTEGER },
+                    type: { type: Type.STRING },
+                    answer: { type: Type.STRING },
+                    expectedAnswer: { type: Type.STRING },
+                  },
+                  required: ['num', 'type'],
                 },
-                required: ['num', 'type'],
               },
             },
+            required: ['title', 'questions'],
           },
-          required: ['title', 'questions'],
         },
-      },
-    })
+      }),
+    ThinkingLevel.MEDIUM
   );
 
   const rawText = (response.text ?? '').trim();

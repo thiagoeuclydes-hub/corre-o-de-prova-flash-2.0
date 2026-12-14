@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { gradeAnswerSheet, type QuestionInput } from '../lib/grader.js';
+import { gradeAnswerSheet, GraderHttpError, type QuestionInput } from '../lib/grader.js';
 import { verifyRequestAuth } from '../lib/auth.js';
 import { readJsonBody } from '../lib/api-utils.js';
 
@@ -49,6 +49,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.status(200).json(parsed);
   } catch (err) {
     console.error('Erro na função Vercel /api/grade:', err);
+    if (err instanceof GraderHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Erro interno ao processar a imagem.';
     res.status(500).json({ error: `Falha na leitura óptica: ${message}` });
   }
