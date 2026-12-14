@@ -197,7 +197,7 @@ async function prepareImageFromFile(
   });
 
   const canvas = document.createElement('canvas');
-  const MAX_DIM = 1024;
+  const MAX_DIM = 920;
   const scale = Math.min(1, MAX_DIM / Math.max(img.width, img.height));
   canvas.width = Math.max(1, Math.round(img.width * scale));
   canvas.height = Math.max(1, Math.round(img.height * scale));
@@ -207,7 +207,7 @@ async function prepareImageFromFile(
   }
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
   let qrCode: string | null = null;
   try {
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -243,6 +243,7 @@ export function ScannerTab({
   const stableFramesRef = useRef<number>(0);
   const lastQrRef = useRef<string | null>(null);
   const isProcessingRef = useRef<boolean>(false);
+  const qrCheckingRef = useRef<boolean>(false);
   const batchRunningRef = useRef<boolean>(false);
 
   const [scanMode, setScanMode] = useState<'single' | 'batch'>('single');
@@ -389,9 +390,36 @@ export function ScannerTab({
       let savedCount = 0;
       let errorCount = 0;
       let lastExamId = exam.id;
+      let authStopped = false;
+      let cursor = 0;
+      const resolvedExams = new Map<string, Exam>(allExams.map((e) => [e.id, e]));
+      const examLookupPromises = new Map<string, Promise<Exam | null>>();
 
-      try {
-        for (const item of queued) {
+      const resolveTargetExam = async (item: BatchPhotoItem): Promise<Exam> => {
+        if (item.detectedQr) {
+          const cached = resolvedExams.get(item.detectedQr);
+          if (cached) return cached;
+          let pending = examLookupPromises.get(item.detectedQr);
+          if (!pending) {
+            pending = onSelectExamByCode(item.detectedQr, false);
+            examLookupPromises.set(item.detectedQr, pending);
+          }
+          const matched = await pending;
+          if (matched) {
+            resolvedExams.set(matched.id, matched);
+            return matched;
+          }
+        }
+        return resolvedExams.get(item.examId) || exam;
+      };
+
+      const runWorker = async () => {
+        while (!authStopped) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= queued.length) return;
+          const item = queued[idx];
+
           setBatchItems((prev) =>
             prev.map((p) =>
               p.id === item.id ? { ...p, status: 'processing', errorMessage: undefined } : p
@@ -399,11 +427,7 @@ export function ScannerTab({
           );
 
           try {
-            let targetExam = allExams.find((e) => e.id === item.examId) || exam;
-            if (item.detectedQr && targetExam.id !== item.detectedQr) {
-              const matched = await onSelectExamByCode(item.detectedQr, false);
-              if (matched) targetExam = matched;
-            }
+            const targetExam = await resolveTargetExam(item);
             lastExamId = targetExam.id;
 
             const base64 = item.dataUrl.split(',')[1] || '';
@@ -457,11 +481,14 @@ export function ScannerTab({
             );
           } catch (err) {
             if (err && typeof err === 'object' && 'isAuth' in err) {
-              onSessionExpired();
+              if (!authStopped) {
+                authStopped = true;
+                onSessionExpired();
+              }
               setBatchItems((prev) =>
                 prev.map((p) => (p.id === item.id ? { ...p, status: 'queued' } : p))
               );
-              break;
+              return;
             }
             errorCount += 1;
             const msg = err instanceof Error ? err.message : 'Erro ao processar foto.';
@@ -471,9 +498,12 @@ export function ScannerTab({
               )
             );
           }
-
-          await new Promise((r) => setTimeout(r, 250));
         }
+      };
+
+      try {
+        const concurrency = Math.min(3, queued.length);
+        await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
 
         if (lastExamId !== exam.id) {
           await onSelectExamByCode(lastExamId, true);
@@ -522,34 +552,37 @@ export function ScannerTab({
       stopCamera();
       setScanMode('batch');
 
-      const prepared: BatchPhotoItem[] = [];
-      for (const file of imageFiles.slice(0, 40)) {
-        try {
-          const { dataUrl, qrCode } = await prepareImageFromFile(file);
-          const matchedLocal = qrCode ? allExams.find((e) => e.id === qrCode) : null;
-          const target = matchedLocal || exam;
-          prepared.push({
-            id: crypto.randomUUID(),
-            fileName: file.name,
-            dataUrl,
-            examId: qrCode || target.id,
-            examTitle: target.title,
-            detectedQr: qrCode,
-            status: 'queued',
-            studentName: '',
-            studentCode: '',
-            score: 0,
-            totalScore: target.totalScore,
-            correctCount: 0,
-            wrongCount: 0,
-            totalQuestions: target.questions.length,
-            answers: [],
-          });
-        } catch {
-          onNotify(`Não foi possível abrir a foto "${file.name}".`, 'warning');
-        }
-      }
+      const resultsList = await Promise.all(
+        imageFiles.slice(0, 40).map(async (file): Promise<BatchPhotoItem | null> => {
+          try {
+            const { dataUrl, qrCode } = await prepareImageFromFile(file);
+            const matchedLocal = qrCode ? allExams.find((e) => e.id === qrCode) : null;
+            const target = matchedLocal || exam;
+            return {
+              id: crypto.randomUUID(),
+              fileName: file.name,
+              dataUrl,
+              examId: qrCode || target.id,
+              examTitle: target.title,
+              detectedQr: qrCode,
+              status: 'queued',
+              studentName: '',
+              studentCode: '',
+              score: 0,
+              totalScore: target.totalScore,
+              correctCount: 0,
+              wrongCount: 0,
+              totalQuestions: target.questions.length,
+              answers: [],
+            };
+          } catch {
+            onNotify(`Não foi possível abrir a foto "${file.name}".`, 'warning');
+            return null;
+          }
+        })
+      );
 
+      const prepared = resultsList.filter((item): item is BatchPhotoItem => item !== null);
       if (prepared.length === 0) return;
 
       setBatchItems((prev) => [...prepared, ...prev]);
@@ -607,7 +640,7 @@ export function ScannerTab({
       }
 
       isProcessingRef.current = true;
-      const MAX_DIM = 1024;
+      const MAX_DIM = 920;
       const scale = Math.min(1, MAX_DIM / Math.max(video.videoWidth, video.videoHeight));
       canvas.width = Math.round(video.videoWidth * scale);
       canvas.height = Math.round(video.videoHeight * scale);
@@ -641,7 +674,7 @@ export function ScannerTab({
         }
       }
 
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
       stopCamera();
       setPreviewDataUrl(dataUrl);
       await analyzeImageWithServer(dataUrl.split(',')[1], 'image/jpeg', activeExam);
@@ -686,53 +719,65 @@ export function ScannerTab({
       qrTimerRef.current = window.setInterval(async () => {
         const vid = videoRef.current;
         const dCanvas = detectCanvasRef.current;
-        if (!vid || !dCanvas || isProcessingRef.current || vid.readyState < 2 || !vid.videoWidth) {
+        if (
+          !vid ||
+          !dCanvas ||
+          isProcessingRef.current ||
+          qrCheckingRef.current ||
+          vid.readyState < 2 ||
+          !vid.videoWidth
+        ) {
           return;
         }
 
-        const scale = Math.min(1, 720 / vid.videoWidth);
-        dCanvas.width = Math.floor(vid.videoWidth * scale);
-        dCanvas.height = Math.floor(vid.videoHeight * scale);
-        const dCtx = dCanvas.getContext('2d', { willReadFrequently: true });
-        if (!dCtx) return;
+        qrCheckingRef.current = true;
+        try {
+          const scale = Math.min(1, 720 / vid.videoWidth);
+          dCanvas.width = Math.floor(vid.videoWidth * scale);
+          dCanvas.height = Math.floor(vid.videoHeight * scale);
+          const dCtx = dCanvas.getContext('2d', { willReadFrequently: true });
+          if (!dCtx) return;
 
-        dCtx.drawImage(vid, 0, 0, dCanvas.width, dCanvas.height);
-        const imgData = dCtx.getImageData(0, 0, dCanvas.width, dCanvas.height);
-        const code = jsQR(imgData.data, imgData.width, imgData.height, {
-          inversionAttempts: 'dontInvert',
-        });
+          dCtx.drawImage(vid, 0, 0, dCanvas.width, dCanvas.height);
+          const imgData = dCtx.getImageData(0, 0, dCanvas.width, dCanvas.height);
+          const code = jsQR(imgData.data, imgData.width, imgData.height, {
+            inversionAttempts: 'dontInvert',
+          });
 
-        const parsedCode = code?.data ? extractExamCodeFromQr(code.data) : null;
+          const parsedCode = code?.data ? extractExamCodeFromQr(code.data) : null;
 
-        if (parsedCode) {
-          if (parsedCode === lastQrRef.current) {
-            stableFramesRef.current += 1;
-          } else {
-            lastQrRef.current = parsedCode;
-            stableFramesRef.current = 1;
-          }
-
-          setDetectedQr(parsedCode);
-          const foundLocally = allExams.find((e) => e.id === parsedCode);
-          if (foundLocally && exam.id !== parsedCode) {
-            await onSelectExamByCode(parsedCode, true);
-          }
-
-          const ready = autoCapture && stableFramesRef.current >= 2;
-          setQrConfirmed(ready);
-
-          if (ready && !isProcessingRef.current) {
-            if (qrTimerRef.current !== null) {
-              window.clearInterval(qrTimerRef.current);
-              qrTimerRef.current = null;
+          if (parsedCode) {
+            if (parsedCode === lastQrRef.current) {
+              stableFramesRef.current += 1;
+            } else {
+              lastQrRef.current = parsedCode;
+              stableFramesRef.current = 1;
             }
-            captureAndAnalyze(parsedCode);
+
+            setDetectedQr(parsedCode);
+            const foundLocally = allExams.find((e) => e.id === parsedCode);
+            if (foundLocally && exam.id !== parsedCode) {
+              await onSelectExamByCode(parsedCode, true);
+            }
+
+            const ready = autoCapture && stableFramesRef.current >= 2;
+            setQrConfirmed(ready);
+
+            if (ready && !isProcessingRef.current) {
+              if (qrTimerRef.current !== null) {
+                window.clearInterval(qrTimerRef.current);
+                qrTimerRef.current = null;
+              }
+              captureAndAnalyze(parsedCode);
+            }
+          } else {
+            stableFramesRef.current = 0;
+            lastQrRef.current = null;
+            setDetectedQr(null);
+            setQrConfirmed(false);
           }
-        } else {
-          stableFramesRef.current = 0;
-          lastQrRef.current = null;
-          setDetectedQr(null);
-          setQrConfirmed(false);
+        } finally {
+          qrCheckingRef.current = false;
         }
       }, 350);
     } catch {

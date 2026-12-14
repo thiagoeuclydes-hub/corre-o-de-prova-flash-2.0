@@ -22,6 +22,21 @@ const ai = new GoogleGenAI({
   },
 });
 
+function isRetryableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  if (
+    msg.includes('api_key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('invalid') ||
+    msg.includes('400') ||
+    msg.includes('401') ||
+    msg.includes('403')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function callGeminiWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -29,9 +44,11 @@ async function callGeminiWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2): P
       return await fn();
     } catch (err) {
       lastError = err;
-      if (attempt < maxRetries) {
-        const delay = 600 * Math.pow(2, attempt);
+      if (attempt < maxRetries && isRetryableError(err)) {
+        const delay = 500 * Math.pow(2, attempt);
         await new Promise((resolve) => setTimeout(resolve, delay));
+      } else {
+        break;
       }
     }
   }
@@ -50,32 +67,51 @@ export async function gradeAnswerSheet(input: GradeInput) {
       ? input.mimeType
       : 'image/jpeg';
 
-  const questionsSpec = input.questions
-    .map((q) => {
-      if (q.type === 'open') {
-        const expected = (q.expectedAnswer || '').trim().slice(0, 64);
-        return `Q${q.num}: ABERTA (gabarito esperado: "${expected}")`;
-      }
-      return `Q${q.num}: OBJETIVA (opções A, B, C, D, E)`;
-    })
-    .join('\n');
+  const hasOpen = input.questions.some((q) => q.type === 'open');
+  const questionsSpec = hasOpen
+    ? input.questions
+        .map((q) =>
+          q.type === 'open'
+            ? `Q${q.num}: ABERTA (gabarito: "${(q.expectedAnswer || '').trim().slice(0, 64)}")`
+            : `Q${q.num}: OBJETIVA`
+        )
+        .join('\n')
+    : `Q1 até Q${input.questions.length}: todas OBJETIVAS (bolinhas A, B, C, D, E).`;
 
-  const prompt = `Você é um leitor óptico (OMR) e avaliador escolar de altíssima precisão analisando a foto de uma "Folha de Respostas Oficial".
-
-Extraia os campos com máxima fidelidade visual:
-1. "studentName": Leia as 16 caixas individuais do campo "NOME DO ALUNO" (letras maiúsculas de fôrma). Reconstrua o nome completo de forma limpa. Se ilegível ou vazio, retorne "".
-2. "studentCode": Leia as 4 caixas do campo "Nº / Matrícula" (apenas dígitos). Se vazio, retorne "".
-3. "answers": Para CADA questão listada abaixo, inspecione cuidadosamente a linha correspondente na folha:
+  const prompt = hasOpen
+    ? `Leitor OMR e avaliador escolar de alta precisão para "Folha de Respostas Oficial".
+Leia:
+1. "studentName": 16 caixas "NOME DO ALUNO" em maiúsculas ("" se vazio).
+2. "studentCode": 4 caixas "Nº / Matrícula" (apenas dígitos, "" se vazio).
+3. "answers" para cada questão:
 ${questionsSpec}
 
-Regras rigorosas para OBJETIVA:
-- Verifique qual bolinha (A, B, C, D ou E) está preenchida/pintada mais escura ou marcada com X claro.
-- Se duas ou mais bolinhas estiverem igualmente marcadas sem rasura óbvia, ou se nenhuma estiver marcada, retorne "opt": "" (em branco/anulada) e indique em "note" (ex: "Marcação dupla" ou "Em branco").
-- Caso contrário, retorne "opt" com a letra exata ("A", "B", "C", "D" ou "E") e "note": "".
+Regras:
+- OBJETIVA: retorne "opt" ("A"|"B"|"C"|"D"|"E" ou "" se em branco/marcação dupla). Só preencha "note" se em branco ou dupla.
+- ABERTA: leia as 32 caixas em "txt" (maiúsculas, máx 32 chars), compare com o gabarito esperado (aceite erros leves de ortografia/OCR) e retorne "sc" (1, 0.5 ou 0) e "note" curto em português.`
+    : `Leitor OMR de alta velocidade e precisão para "Folha de Respostas Oficial".
+Leia:
+1. "studentName": 16 caixas "NOME DO ALUNO" em maiúsculas ("" se vazio).
+2. "studentCode": 4 caixas "Nº / Matrícula" (apenas dígitos, "" se vazio).
+3. "answers" para ${questionsSpec}
 
-Regras rigorosas para ABERTA:
-- Leia as 32 caixas (2 linhas x 16 quadrículos) da questão correspondente em letras maiúsculas e retorne em "txt" (máximo 32 caracteres).
-- Compare "txt" com o gabarito esperado considerando erros leves de ortografia/OCR: retorne "sc" = 1 (correto), 0.5 (parcialmente correto) ou 0 (incorreto/em branco), e uma explicação curta em "note" em português.`;
+Regras OBJETIVAS (seja direto e conciso):
+- Para cada questão n, identifique a bolinha (A, B, C, D ou E) mais escura/preenchida ou marcada com X e retorne em "opt".
+- Se duas ou mais bolinhas estiverem marcadas sem rasura óbvia, ou nenhuma marcada, retorne "opt": "" e "note": "Marcação dupla" ou "Em branco". Caso contrário, omita "note".`;
+
+  const answerItemProperties: Record<string, { type: Type }> = hasOpen
+    ? {
+        n: { type: Type.INTEGER },
+        opt: { type: Type.STRING },
+        txt: { type: Type.STRING },
+        sc: { type: Type.NUMBER },
+        note: { type: Type.STRING },
+      }
+    : {
+        n: { type: Type.INTEGER },
+        opt: { type: Type.STRING },
+        note: { type: Type.STRING },
+      };
 
   const response = await callGeminiWithBackoff(() =>
     ai.models.generateContent({
@@ -103,13 +139,7 @@ Regras rigorosas para ABERTA:
               type: Type.ARRAY,
               items: {
                 type: Type.OBJECT,
-                properties: {
-                  n: { type: Type.INTEGER },
-                  opt: { type: Type.STRING },
-                  txt: { type: Type.STRING },
-                  sc: { type: Type.NUMBER },
-                  note: { type: Type.STRING },
-                },
+                properties: answerItemProperties,
                 required: ['n'],
               },
             },
