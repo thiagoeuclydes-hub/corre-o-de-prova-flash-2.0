@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   FolderOpen,
+  ImagePlus,
   Plus,
   Printer,
   QrCode,
@@ -28,6 +29,7 @@ interface ExamBuilderTabProps {
   onCreateNewExam: () => void;
   onOpenExamsModal: () => void;
   onOpenShareModal: () => void;
+  onOpenReconstructModal: () => void;
   onNotify: (msg: string, type: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
@@ -41,6 +43,7 @@ export function ExamBuilderTab({
   onCreateNewExam,
   onOpenExamsModal,
   onOpenShareModal,
+  onOpenReconstructModal,
   onNotify,
 }: ExamBuilderTabProps) {
   const [questionCountInput, setQuestionCountInput] = useState<string>(
@@ -157,6 +160,15 @@ export function ExamBuilderTab({
           >
             <Plus className="w-4 h-4" />
             <span>Nova Prova</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenReconstructModal}
+            className="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <ImagePlus className="w-3.5 h-3.5 text-amber-700" />
+            <span>Recuperar por Foto</span>
           </button>
 
           <button

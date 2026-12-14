@@ -50,6 +50,7 @@ import { GuideTab } from './components/GuideTab';
 import { ExamsModal } from './components/ExamsModal';
 import { ShareExamModal } from './components/ShareExamModal';
 import { AuthHelpModal } from './components/AuthHelpModal';
+import { ReconstructExamModal } from './components/ReconstructExamModal';
 import { decodeExamTransferInput, decodeExamsTransferInput } from './lib/transfer';
 import {
   deleteExamSheetPhotos,
@@ -275,6 +276,7 @@ function WorkspaceApp() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [examsModalOpen, setExamsModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [reconstructModalOpen, setReconstructModalOpen] = useState(false);
   const [autoOpenReport, setAutoOpenReport] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmState, setConfirmState] = useState<{
@@ -776,6 +778,27 @@ function WorkspaceApp() {
     }
   };
 
+  const handleRestoreExam = async (restored: Exam) => {
+    const clean = sanitizeExamPayload(restored, activeUid || 'professor');
+    deletedExamIdsRef.current.delete(clean.id);
+    autoAttemptedRef.current.delete(clean.id);
+
+    setExams((prev) => [clean, ...prev.filter((e) => e.id !== clean.id)]);
+    setActiveExamId(clean.id);
+    setActiveTab('criar');
+
+    if (activeUid) {
+      const ok = await persistExamToCloud(clean, activeUid);
+      if (ok) {
+        notify(`Prova "${clean.title}" (${clean.id}) restaurada e salva no Firebase!`, 'success');
+      } else {
+        notify(`Prova "${clean.title}" (${clean.id}) restaurada localmente.`, 'warning');
+      }
+    } else {
+      notify(`Prova "${clean.title}" (${clean.id}) restaurada neste navegador!`, 'success');
+    }
+  };
+
   const handleDeleteExam = (examId: string) => {
     setConfirmState({
       title: 'Excluir prova',
@@ -1196,6 +1219,7 @@ function WorkspaceApp() {
             onCreateNewExam={handleCreateNewExam}
             onOpenExamsModal={() => setExamsModalOpen(true)}
             onOpenShareModal={() => setShareModalOpen(true)}
+            onOpenReconstructModal={() => setReconstructModalOpen(true)}
             onNotify={notify}
           />
         )}
@@ -1252,8 +1276,23 @@ function WorkspaceApp() {
         onDeleteExam={handleDeleteExam}
         onSyncAllToCloud={handleSyncAllToCloud}
         onImportTransferCode={handleImportTransferCode}
+        onOpenReconstructModal={() => setReconstructModalOpen(true)}
         onNotify={notify}
         onClose={() => setExamsModalOpen(false)}
+      />
+
+      <ReconstructExamModal
+        isOpen={reconstructModalOpen}
+        existingExamIds={new Set(exams.map((e) => e.id))}
+        getAuthToken={getAuthToken}
+        onRequireAuth={() => setAuthModalState({ open: true, reason: 'connect' })}
+        onSessionExpired={() => {
+          setCustomSession(null);
+          setAuthModalState({ open: true, reason: 'connect' });
+        }}
+        onRestoreExam={handleRestoreExam}
+        onNotify={notify}
+        onClose={() => setReconstructModalOpen(false)}
       />
 
       {activeExam && (

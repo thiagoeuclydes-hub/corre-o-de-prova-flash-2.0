@@ -2,7 +2,12 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { gradeAnswerSheet, type QuestionInput } from './lib/grader.ts';
+import {
+  gradeAnswerSheet,
+  reconstructExamFromImages,
+  type QuestionInput,
+  type ReconstructImagePart,
+} from './lib/grader.ts';
 import {
   claimFirstAdmin,
   getAuthStatus,
@@ -95,6 +100,44 @@ app.post('/api/grade', async (req, res) => {
     console.error('Erro na rota /api/grade:', err);
     const message = err instanceof Error ? err.message : 'Erro interno ao processar a imagem.';
     res.status(500).json({ error: `Falha na leitura óptica: ${message}` });
+  }
+});
+
+app.post('/api/reconstruct-exam', async (req, res) => {
+  const session = await verifyRequestAuth(req.headers.authorization);
+  if (!session.valid) {
+    res.status(401).json({
+      error: 'Sessão expirada ou não autenticada. Conecte sua conta Google para usar a leitura por imagem.',
+    });
+    return;
+  }
+
+  try {
+    const body = (req.body || {}) as {
+      images?: ReconstructImagePart[];
+      detectedQrCode?: string | null;
+    };
+
+    const validImages = Array.isArray(body?.images)
+      ? body.images.filter(
+          (img) => img && typeof img.imageBase64 === 'string' && img.imageBase64.length > 0
+        )
+      : [];
+
+    if (validImages.length === 0 || validImages.length > 3) {
+      res.status(400).json({ error: 'Envie entre 1 e 3 imagens nítidas da prova ou gabarito.' });
+      return;
+    }
+
+    const reconstructed = await reconstructExamFromImages({
+      images: validImages,
+      detectedQrCode: typeof body.detectedQrCode === 'string' ? body.detectedQrCode : null,
+    });
+    res.json(reconstructed);
+  } catch (err) {
+    console.error('Erro na rota /api/reconstruct-exam:', err);
+    const message = err instanceof Error ? err.message : 'Erro interno ao analisar a imagem.';
+    res.status(500).json({ error: `Falha ao ler a prova na imagem: ${message}` });
   }
 });
 

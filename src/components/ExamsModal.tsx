@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Cloud, Copy, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Cloud, Copy, ImagePlus, RefreshCw, Trash2, X } from 'lucide-react';
 import type { Exam } from '../types';
 import { encodeExamsBundleCode } from '../lib/transfer';
 
@@ -14,6 +14,7 @@ interface ExamsModalProps {
   onDeleteExam: (examId: string) => void;
   onSyncAllToCloud: () => void;
   onImportTransferCode: (rawInput: string) => number;
+  onOpenReconstructModal: () => void;
   onNotify: (msg: string, type: 'success' | 'error' | 'info' | 'warning') => void;
   onClose: () => void;
 }
@@ -29,6 +30,7 @@ export function ExamsModal({
   onDeleteExam,
   onSyncAllToCloud,
   onImportTransferCode,
+  onOpenReconstructModal,
   onNotify,
   onClose,
 }: ExamsModalProps) {
@@ -171,6 +173,25 @@ export function ExamsModal({
           </div>
           {importError && <p className="text-xs text-rose-700">{importError}</p>}
         </form>
+
+        {/* Recuperar prova apagada por foto */}
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-amber-950">
+            <strong>Apagou uma prova sem querer?</strong> Monte ela de volta enviando a foto do
+            gabarito e do QR Code.
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenReconstructModal();
+            }}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <ImagePlus className="w-3.5 h-3.5" />
+            <span>Recuperar por Foto</span>
+          </button>
+        </div>
 
         <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto pr-1">
           {exams.length === 0 ? (
